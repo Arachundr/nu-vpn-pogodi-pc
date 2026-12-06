@@ -24,18 +24,29 @@ import uuid
 
 API_BASE = "https://bal.clause.su"
 SESSION_URL = API_BASE + "/api/proxy-session/v2"
-LOAD_URL = API_BASE + "/api/server-load"
+LOAD_URL = API_BASE + "/api/server-load-20261111-ext1"
+CATALOG_URL = API_BASE + "/api/extension-servers-20261111-ext1"
 
-# Бесплатные серверы Bunny (совпадает с MAIN_FREE_POOL_SERVERS в расширении).
-SERVERS = ["frankfurt", "netherlands_free", "vienna_free"]
+# Бесплатные серверы Bunny (fallback, если каталог недоступен).
+SERVERS = [
+    "frankfurt", "frankfurt_backup_7", "frankfurt_backup_8",
+    "frankfurt_backup_13", "frankfurt_backup_14", "frankfurt_backup_15",
+    "frankfurt_backup_16", "frankfurt_backup_19", "frankfurt_backup_21",
+    "frankfurt_backup_22", "frankfurt_backup_23", "frankfurt_backup_24",
+    "frankfurt_backup_25", "frankfurt_backup_26", "frankfurt_backup_27",
+    "frankfurt_backup_28", "netherlands_free", "netherlands_backup_8",
+    "netherlands_backup_9", "netherlands_backup_10", "vienna_free",
+    "vienna_free_2", "vienna_free_3", "vienna_free_5", "vienna_free_6",
+]
 SERVER_TITLES = {
-    "frankfurt": "Франкфурт",
-    "netherlands_free": "Нидерланды",
-    "vienna_free": "Вена",
+    key: ("Франкфурт" if key.startswith("frankfurt")
+          else "Вена" if key.startswith("vienna")
+          else "Нидерланды")
+    for key in SERVERS
 }
 
 EXTENSION_ID = "lklimgabcbcgnpdmhcgeomcpigimjdfe"
-CLIENT_VERSION = "2.0.23"
+CLIENT_VERSION = "2.0.73"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 SESSION_TTL_DEFAULT_MS = 30 * 60 * 1000
@@ -187,15 +198,85 @@ def request_session(server_key, install_id, timeout=15):
 
 
 def server_load(timeout=10):
-    """Нагрузка серверов (необязательно). Возвращает dict или {}."""
+    """Нагрузка серверов (необязательно). Возвращает {key: int(load)} или {}."""
     try:
         req = urllib.request.Request(LOAD_URL, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         servers = data.get("servers")
-        return servers if isinstance(servers, dict) else {}
+        if not isinstance(servers, dict):
+            return {}
+        load = {}
+        for key, item in servers.items():
+            if not isinstance(item, dict) or item.get("proxyOnline") is not True:
+                continue
+            try:
+                load[key] = int(item.get("load"))
+            except (TypeError, ValueError):
+                continue
+        return load
     except Exception:
         return {}
+
+
+CATALOG_CACHE_TTL_MS = 3600 * 1000
+
+
+def _cache_path(cache_dir):
+    base = cache_dir or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "catalog_cache.json")
+
+
+def _read_catalog_cache(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("keys"), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def catalog_keys(cache_dir=None, timeout=8):
+    """Ключи бесплатных серверов из каталога. Никогда не бросает."""
+    path = _cache_path(cache_dir)
+    cached = _read_catalog_cache(path)
+    now = int(time.time() * 1000)
+    if cached and now - int(cached.get("at") or 0) < CATALOG_CACHE_TTL_MS:
+        return [str(k) for k in cached["keys"]]
+
+    try:
+        req = urllib.request.Request(CATALOG_URL, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        servers = data.get("servers")
+        if not isinstance(servers, list):
+            raise ValueError("bad payload")
+        keys = [str(item["key"]) for item in servers
+                if isinstance(item, dict)
+                and item.get("product") == "free"
+                and item.get("enabled") is True
+                and item.get("key")]
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"at": now, "keys": keys}, f)
+        except OSError:
+            pass
+        return keys
+    except Exception:
+        if cached:
+            return [str(k) for k in cached["keys"]]
+        return list(SERVERS)
+
+
+def ordered_keys(cache_dir=None):
+    """Ключи каталога, отсортированные по нагрузке; без данных — в конце."""
+    keys = catalog_keys(cache_dir)
+    if not keys:
+        return list(SERVERS)
+    load = server_load()
+    return sorted(keys, key=lambda k: (0, load[k]) if k in load else (1, 0))
 
 
 # ---------------------------------------------------------------- browser fallback

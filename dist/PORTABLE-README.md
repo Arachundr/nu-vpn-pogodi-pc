@@ -1,6 +1,6 @@
-BunnySwitch Portable — как запустить на другом компьютере
-========================================================
-Версия: v3 (интерфейс и мост). Порты: BunnySwitch — 127.0.0.1:8899,
+Ну, ВПН, погоди! (NuVpnPogodi) Portable — как запустить на другом компьютере
+==========================================================================
+Версия: v3 (интерфейс и мост). Порты: Ну, ВПН, погоди! — 127.0.0.1:8899,
 мост Hermes (другая программа) — 127.0.0.1:8888; их не путать.
 
 Что это: портативная папка. Внутри уже есть всё, что нужно — мост на
@@ -67,8 +67,8 @@ Hermes.exe. Правило на Hermes.exe покрывает только ок�
 даёт: без правила на python.exe запросы уходят напрямую и OpenRouter отвечает
 403 "Access denied by security policy" (блокировка российского IP). Поэтому
 python.exe в списке обязателен, пока мост жив (иначе Python остаётся без сети —
-включите автозапуск BunnySwitch).
-- Не запускайте два экземпляра BunnySwitch одновременно.
+включите автозапуск Ну, ВПН, погоди!).
+- Не запускайте два экземпляра Ну, ВПН, погоди! одновременно.
 - Не правьте профиль ProxyBridge вручную: он перезаписывается при каждом
   «Применить» и при старте.
 
@@ -83,7 +83,7 @@ Censor Tracker — бесплатный общий пул релеев (TLS-пр
 
 Что внутри
 ----------
-dist\BunnySwitch.exe            интерфейс + управление мостом и ProxyBridge
+dist\NuVpnPogodi.exe            интерфейс + управление мостом и ProxyBridge
 dist\bridge\bunny_bridge.py     локальный HTTP-прокси 127.0.0.1:8899 (Bunny API)
 dist\python\                    встроенный Python для моста
 dist\ProxyBridge\               ProxyBridge-Setup-4.3.0.exe + файлы (для установки)
@@ -95,10 +95,10 @@ build\                          исходники и app.manifest (для пе�
 --------------------------------------------------
   cd /d <папка>\build
   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe ^
-    /platform:anycpu /optimize+ /out:..\dist\BunnySwitch.exe ^
+    /platform:anycpu /optimize+ /out:..\dist\NuVpnPogodi.exe ^
     /win32manifest:app.manifest /r:System.Web.Extensions.dll BunnySwitch.cs
 Важно: запускать из папки build, иначе csc путает относительные пути.
-Рядом с exe должен лежать dist\BunnySwitch.exe.config (PerMonitorV2) — он задаёт
+Рядом с exe должен лежать dist\NuVpnPogodi.exe.config (PerMonitorV2) — он задаёт
 корректное масштабирование интерфейса при 125/150% и смене монитора. Не удаляйте его.
 
 Единственный источник кода моста — build\*.py
@@ -117,7 +117,7 @@ providers.py, selftest.py). Затем одной командой разлож�
   1) UDP, порт 53   → DIRECT  (DNS напрямую; HTTP-прокси UDP не умеет)
   2) TCP, все порты → PROXY   (через мост 127.0.0.1:8899)
   3) UDP, все порты → BLOCK   (анти-утечка QUIC/STUN)
-Правила не создаются для bunny_runner.exe / BunnySwitch.exe (мост) и для
+Правила не создаются для bunny_runner.exe / NuVpnPogodi.exe (мост) и для
 pythonw.exe / pyw.exe (оконные интерпретаторы, включая мост Hermes на 8888).
 Скрипты .py/.cmd/.bat в перехват не попадают вовсе — они идут через env.
 

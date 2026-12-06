@@ -1,3 +1,3 @@
 @echo off
 cd /d "%~dp0"
-start "" "%~dp0BunnySwitch.exe"
+start "" "%~dp0NuVpnPogodi.exe"

@@ -22,3 +22,4 @@ _audit/test-dist/
 # IDE / local caches
 .gradle/
 .idea/
+build/catalog_cache.json

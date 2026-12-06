@@ -1,4 +1,4 @@
-# BunnySwitch
+# Ну, ВПН, погоди! (ПК-версия)
 
 Портативный переключатель VPN/прокси для Windows 10/11 x64. Поднимает локальный HTTP-прокси
 на `127.0.0.1:8899`, получает доступ к бесплатным серверам Bunny через официальный API и
@@ -14,7 +14,7 @@
 
 ## Запуск готовой сборки
 
-`dist\START.cmd` или `dist\BunnySwitch.exe` (ключ `--show` — сразу с окном). Нужен один
+`dist\START.cmd` или `dist\NuVpnPogodi.exe` (ключ `--show` — сразу с окном). Нужен один
 запрос UAC: драйвер WinDivert для ProxyBridge без него не работает. Подробности —
 `dist/README.txt` и `dist/PORTABLE-README.md`, проверка окружения — `dist\SELF-TEST.cmd`.
 
@@ -23,7 +23,7 @@
 `_audit/build_exe.py` вызывает `csc.exe` из .NET Framework 4.x (пути зашиты в скрипте):
 
 ```
-python _audit/build_exe.py dist\BunnySwitch.new.exe
+python _audit/build_exe.py dist\NuVpnPogodi.exe
 ```
 
 ## Тесты

@@ -5,7 +5,7 @@ set "R=%~dp0"
 if "%BUNNY_BRIDGE_PORT%"=="" (set "PORT=8899") else (set "PORT=%BUNNY_BRIDGE_PORT%")
 set FAILS=0
 echo ============================================
-echo  BunnySwitch SELF-TEST  (port %PORT%)
+echo  NuVpnPogodi SELF-TEST  (port %PORT%)
 echo ============================================
 
 call :check_ping
@@ -38,14 +38,14 @@ exit /b 0
 :check_profile
 echo.
 echo [3/5] Профиль ProxyBridge без процессов моста...
-set "PROFILE=%APPDATA%\ProxyBridge\profiles\BunnySwitch.pbprofile"
+set "PROFILE=%APPDATA%\ProxyBridge\profiles\NuVpnPogodi.pbprofile"
 if not exist "%PROFILE%" (
   echo   [FAIL] профиль не найден & set /a FAILS+=1 & exit /b 0
 )
 rem Профиль — один JSON в одну строку, поэтому ищем через PowerShell, а не
-rem findstr: иначе имя правила "BunnySwitch: python.exe" ложно ловится как
+rem findstr: иначе имя правила "NuVpnPogodi: python.exe" ложно ловится как
 rem процесс моста. python.exe разрешён (мост работает как bunny_runner.exe).
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$p=Join-Path $env:APPDATA 'ProxyBridge\profiles\BunnySwitch.pbprofile'; try{$j=Get-Content -Raw -LiteralPath $p | ConvertFrom-Json}catch{exit 2}; $bad=@($j.ProxyRules | Where-Object { $_.ProcessName -match '^(bunny_runner|bunny_bridge|bunnyswitch|pythonw|pyw)' }); if($bad.Count -gt 0){exit 3}; $py=@($j.ProxyRules | Where-Object { $_.ProcessName -match '^python' }); if($py.Count -gt 0){exit 4}; exit 0"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$p=Join-Path $env:APPDATA 'ProxyBridge\profiles\NuVpnPogodi.pbprofile'; try{$j=Get-Content -Raw -LiteralPath $p | ConvertFrom-Json}catch{exit 2}; $bad=@($j.ProxyRules | Where-Object { $_.ProcessName -match '^(bunny_runner|bunny_bridge|bunnyswitch|pythonw|pyw)' }); if($bad.Count -gt 0){exit 3}; $py=@($j.ProxyRules | Where-Object { $_.ProcessName -match '^python' }); if($py.Count -gt 0){exit 4}; exit 0"
 set "PRC=%ERRORLEVEL%"
 if "%PRC%"=="0" echo   [OK] запрещённых процессов моста нет
 if "%PRC%"=="2" (echo   [FAIL] профиль не читается & set /a FAILS+=1)

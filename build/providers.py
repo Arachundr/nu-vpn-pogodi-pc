@@ -292,7 +292,11 @@ class BunnyProvider(Provider):
             install_id, log=log, allow_browser_cache=self.allow_browser_cache)
 
     def servers(self):
-        return [(key, bunny_api.SERVER_TITLES.get(key, key)) for key in bunny_api.SERVERS]
+        try:
+            keys = bunny_api.ordered_keys(None)
+        except Exception:
+            keys = bunny_api.SERVERS
+        return [(key, bunny_api.SERVER_TITLES.get(key, key)) for key in keys]
 
     def get(self, key, force=False):
         try:

@@ -41,8 +41,8 @@ namespace BunnySwitch
             bool singleInstance;
             // Тестовый экземпляр живёт рядом с боевым: свой мьютекс, свой порт.
             string mutexName = Environment.GetEnvironmentVariable("BUNNY_TEST_INSTANCE") == "1"
-                ? @"Global\BunnySwitch.SingleInstance.Test"
-                : @"Global\BunnySwitch.SingleInstance";
+                ? @"Global\NuVpnPogodi.SingleInstance.Test"
+                : @"Global\NuVpnPogodi.SingleInstance";
             using (Mutex instanceLock = new Mutex(true, mutexName, out singleInstance))
             {
                 if (!singleInstance)
@@ -84,7 +84,7 @@ namespace BunnySwitch
 
         // ------------------------------------------------------------ single instance
 
-        private const string WindowTitle = "BunnySwitch — интернет без волков";
+        private const string WindowTitle = "Ну, ВПН, погоди! — интернет без волков";
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr FindWindow(string className, string windowName);
@@ -108,8 +108,8 @@ namespace BunnySwitch
                     return;
                 }
                 MessageBox.Show(
-                    "BunnySwitch уже запущен — его окно свёрнуто в трей (значок у часов).",
-                    "BunnySwitch", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    "NuVpnPogodi уже запущен — его окно свёрнуто в трей (значок у часов).",
+                    "NuVpnPogodi", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch { }
         }
@@ -908,9 +908,10 @@ namespace BunnySwitch
 
     internal sealed class MainForm : Form
     {
-        private const string AppName = "BunnySwitch";
-        private const string ProfileName = "BunnySwitch";
-        private const string TaskName = "BunnySwitch";
+        private const string AppName = "NuVpnPogodi";
+        private const string ProfileName = "NuVpnPogodi";
+        private const string TaskName = "NuVpnPogodi";
+        private const string LegacyTaskName = "BunnySwitch";
 
         private readonly string baseDir;
         private readonly string configDir;
@@ -1104,7 +1105,7 @@ namespace BunnySwitch
 
         private void BuildUi()
         {
-            Text = "BunnySwitch — интернет без волков";
+            Text = "Ну, ВПН, погоди! — интернет без волков";
             ClientSize = baseClientSize;
             MinimumSize = new Size(880, 600);
             StartPosition = FormStartPosition.CenterScreen;
@@ -1131,7 +1132,7 @@ namespace BunnySwitch
             pnlSide.Controls.Add(mascot);
 
             lblBrand.SetBounds(94, 24, 156, 22);
-            lblBrand.Text = "BunnySwitch";
+            lblBrand.Text = "Ну, ВПН, погоди!";
             lblBrand.ForeColor = Color.White;
             pnlSide.Controls.Add(lblBrand);
 
@@ -1204,7 +1205,7 @@ namespace BunnySwitch
             btnProxyBridge.Click += OnOpenProxyBridge;
             pnlSide.Controls.Add(btnProxyBridge);
 
-            lblVersion.Text = "v3 · заяц на посту";
+            lblVersion.Text = "v4 · заяц на посту";
             lblVersion.ForeColor = Color.FromArgb(90, 110, 140);
             pnlSide.Controls.Add(lblVersion);
 
@@ -1423,7 +1424,7 @@ namespace BunnySwitch
         private void ApplyFonts()
         {
             Font = F(13, FontStyle.Regular);
-            lblBrand.Font = F(15, FontStyle.Bold);
+            lblBrand.Font = F(13, FontStyle.Bold);
             lblBrandSub.Font = F(10.5f, FontStyle.Regular);
             lblSection.Font = F(10, FontStyle.Regular);
             lblStatus.Font = F(20, FontStyle.Bold);
@@ -1894,7 +1895,7 @@ namespace BunnySwitch
 
             tray = new NotifyIcon();
             tray.Icon = iconBlue;
-            tray.Text = "BunnySwitch";
+            tray.Text = AppName;
             tray.ContextMenuStrip = menu;
             tray.Visible = true;
             tray.DoubleClick += delegate { ShowFromTray(); };
@@ -2151,7 +2152,7 @@ namespace BunnySwitch
                     else if (restored != null)
                         Log("Не удалось восстановить прокси после сбоя: " + restored);
                 }
-                Log("Запуск BunnySwitch (" + WindowsIdentity.GetCurrent().Name
+                Log("Запуск " + AppName + " (" + WindowsIdentity.GetCurrent().Name
                     + ", elevated=" + Program.IsElevated()
                     + ", IL=" + Program.IntegrityLevel()
                     + ", write=" + Program.CanWriteProfileDir() + ")");
@@ -2192,7 +2193,7 @@ namespace BunnySwitch
                         Ui(delegate
                         {
                             MessageBox.Show(this,
-                                "Не удалось запустить мост BunnySwitch.\nПодробности в logs\\gui.log и logs\\bridge.log.",
+                                "Не удалось запустить мост " + AppName + ".\nПодробности в logs\\gui.log и logs\\bridge.log.",
                                 AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
                         });
                         return;
@@ -3184,8 +3185,8 @@ namespace BunnySwitch
                 {
                     tray.Icon = icon;
                     tray.Text = connected
-                        ? "BunnySwitch — трафик идёт (заяц бдит)"
-                        : "BunnySwitch — трафик стоит, заяц грустит";
+                        ? AppName + " — трафик идёт (заяц бдит)"
+                        : AppName + " — трафик стоит, заяц грустит";
                 }
                 Icon = icon;
             }
@@ -3533,7 +3534,7 @@ namespace BunnySwitch
                             "«" + name + "» — интерпретатор Python.\n\n"
                             + "Правила перехвата сравниваются только с именем процесса, поэтому "
                             + "через прокси пойдёт любой процесс с именем " + name + ".\n\n"
-                            + "Мост BunnySwitch работает как bunny_runner.exe, так что петли не будет. "
+                            + "Мост " + AppName + " работает как bunny_runner.exe, так что петли не будет. "
                             + "Для одного скрипта проще добавить сам .py (режим [env]). Продолжить?",
                             AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                         if (answer != DialogResult.Yes)
@@ -3693,7 +3694,7 @@ namespace BunnySwitch
                 StringBuilder text = new StringBuilder();
                 text.Append("@echo off\r\n");
                 text.Append("%SystemRoot%\\System32\\chcp.com 65001 >nul\r\n");
-                text.Append("rem Generated by BunnySwitch: egress via HTTP(S)_PROXY env vars.\r\n");
+                text.Append("rem Generated by NuVpnPogodi: egress via HTTP(S)_PROXY env vars.\r\n");
                 text.Append("set \"HTTP_PROXY=" + proxy + "\"\r\n");
                 text.Append("set \"HTTPS_PROXY=" + proxy + "\"\r\n");
                 text.Append("set \"http_proxy=" + proxy + "\"\r\n");
@@ -3810,7 +3811,7 @@ namespace BunnySwitch
             MessageBox.Show(this,
                 "«" + key + "» перехватывается правилом ProxyBridge.\n\n"
                 + "Запустите программу обычным способом — прокси применится автоматически, "
-                + "пока BunnySwitch и ProxyBridge запущены.", AppName,
+                + "пока " + AppName + " и ProxyBridge запущены.", AppName,
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
@@ -3871,6 +3872,11 @@ namespace BunnySwitch
                 RunHidden(SystemExe("schtasks.exe"), "/Delete /TN \"" + TaskName + "\" /F", 20000);
                 return StartupTaskExists() ? "задача автозапуска не удалилась" : null;
             }
+
+            // Миграция со старого бренда: удаляем оставшуюся задачу "BunnySwitch".
+            // Если её нет, schtasks вернёт ошибку — она нам не мешает.
+            RunHidden(SystemExe("schtasks.exe"),
+                "/Delete /TN \"" + LegacyTaskName + "\" /F", 20000);
 
             string exe = Application.ExecutablePath;
             string quoted = "\"" + exe + "\"";
