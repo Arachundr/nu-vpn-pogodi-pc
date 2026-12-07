@@ -1,0 +1,29 @@
+{
+  "allow_browser_cache": true,
+  "current_server": "auto",
+  "autoswitch": true,
+  "apps": ["chrome.exe","msedge.exe","browser.exe","firefox.exe","opera.exe","brave.exe","Telegram.exe","Discord.exe"],
+  "autostart": false,
+  "env_apps": [],
+  "provider": "unified",
+  "failover": ["unified","bunny","dp","browsec","censor"],
+  "providers": {
+    "unified": {"type": "unified", "title": "Общий каталог", "enabled": true,
+                "url": "https://raw.githubusercontent.com/Arachundr/nu-vpn-pogodi-catalog/master/servers.json",
+                "timeout": 8, "cache_ttl": 1800},
+    "bunny": {"type": "bunny", "title": "Bunny VPN", "enabled": true},
+    "dp": {"type": "json_config", "title": "VPG (ChatGPT Россия)", "enabled": true,
+           "url": "https://token.dark-proxy.ru/pphakoegbpaabllnkbjadgpjckkbgdkp.php",
+           "key": "auto", "session_ttl": 180},
+    "browsec": {"type": "browsec", "title": "Browsec (Латвия)", "enabled": true,
+                "country": "lv", "session_ttl": 180, "list_ttl": 900,
+                "countries": ["lv"], "connect_timeout": 8, "via": "bunny",
+                "allow_ports": [443]},
+    "censor": {"type": "censor", "title": "Censor Tracker", "enabled": true,
+               "session_ttl": 600, "list_ttl": 900, "connect_timeout": 10,
+               "allow_ports": [443]}
+  },
+  "close_action": "tray",
+  "first_run_done": false,
+  "log_open": false
+}
