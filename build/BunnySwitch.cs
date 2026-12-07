@@ -627,6 +627,23 @@ namespace BunnySwitch
         }
     }
 
+    /// <summary>Строка общего списка серверов: провайдер, узел, пинг, доступность.</summary>
+    internal class ServerItem
+    {
+        public string Provider = "";
+        public string Key = "";
+        public string Title = "";
+        public string ProviderTitle = "";
+        public int? Ping;
+        public bool Alive = true;
+        public bool Current;
+
+        public string Tag
+        {
+            get { return Provider + ":" + Key; }
+        }
+    }
+
     /// <summary>Строка списка серверов: индикатор, страна и чип «текущий».</summary>
     internal class ServerRow : RadioButton
     {
@@ -967,8 +984,13 @@ namespace BunnySwitch
         private readonly Panel pnlServers = new Panel();
         private readonly List<ServerRow> serverRadios = new List<ServerRow>();
         private readonly List<string> serverKeys = new List<string>();
+        private readonly Dictionary<string, string> providerTitles =
+            new Dictionary<string, string>();
         private string serverListSignature = "";
         private string shownServer = "";
+        private bool serversExpanded;
+        private System.Collections.ArrayList lastServerList;
+        private BunnyButton btnServersMore;
 
         private readonly BunnyCard grpApps = new BunnyCard();
         private readonly Label lblAppsTitle = new Label();
@@ -1481,6 +1503,11 @@ namespace BunnySwitch
             chkBrowserCache.UiScale = ui;
             foreach (ServerRow row in serverRadios)
                 row.UiScale = ui;
+            if (btnServersMore != null)
+            {
+                btnServersMore.UiScale = ui;
+                btnServersMore.Font = F(12, FontStyle.Regular);
+            }
         }
 
         private void LayoutAll()
@@ -1556,6 +1583,9 @@ namespace BunnySwitch
             int rowW = Math.Max(S(60), pnlServers.ClientSize.Width - S(2));
             for (int i = 0; i < serverRadios.Count; i++)
                 serverRadios[i].SetBounds(0, S(2) + i * S(44), rowW, S(44));
+            if (btnServersMore != null && !btnServersMore.IsDisposed)
+                btnServersMore.SetBounds(S(12), S(6) + serverRadios.Count * S(44),
+                    Math.Max(S(60), rowW - S(24)), S(36));
         }
 
         private void LayoutAppsCard()
@@ -1889,7 +1919,8 @@ namespace BunnySwitch
         {
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Открыть", null, delegate { ShowFromTray(); });
-            menu.Items.Add("Переключить сервер", null, delegate { SwitchTo(NextServer(currentServer)); });
+            menu.Items.Add("Переключить сервер", null,
+                delegate { SwitchTo(NextServer(currentProvider + ":" + currentServer)); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Выход", null, delegate { ExitApp(); });
 
@@ -2769,7 +2800,9 @@ namespace BunnySwitch
 
         private Dictionary<string, object> BridgeStatus()
         {
-            string json = HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-status", 4000);
+            // Список строится по всем провайдерам: первый ответ может ждать
+            // загрузку их каталогов, поэтому лимит больше обычного опроса.
+            string json = HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-status", 15000);
             JavaScriptSerializer serializer = new JavaScriptSerializer();
             return serializer.Deserialize<Dictionary<string, object>>(json);
         }
@@ -2985,7 +3018,7 @@ namespace BunnySwitch
             {
                 chkAuto.Checked = autoSwitch;
                 ApplyServers(data.ContainsKey("servers")
-                    ? data["servers"] as System.Collections.ArrayList : null, providerKey);
+                    ? data["servers"] as System.Collections.ArrayList : null);
             }
             finally
             {
@@ -3253,52 +3286,126 @@ namespace BunnySwitch
             if (radio == null || !radio.Checked)
                 return;
             string key = Convert.ToString(radio.Tag);
-            if (key != currentServer)
-                SwitchToServer(key);
+            if (key != currentProvider + ":" + currentServer)
+                SwitchTo(key);
         }
 
         private void OnServerClick(object sender, EventArgs e)
         {
             RadioButton radio = sender as RadioButton;
-            if (radio != null && Convert.ToString(radio.Tag) == currentServer)
+            if (radio != null && Convert.ToString(radio.Tag) == currentProvider + ":" + currentServer)
                 radio.Checked = true;
         }
 
-        // Список серверов строится из /bunny-bridge-status (поле servers),
-        // а не из жёстко зашитых трёх узлов Bunny — так видны и страны Browsec.
-        private void ApplyServers(System.Collections.ArrayList list, string providerKey)
+        // Список серверов — один общий: /bunny-bridge-status отдаёт узлы всех
+        // включённых провайдеров с пингом, лучшие первыми.
+        private List<ServerItem> ParseServerItems(System.Collections.ArrayList list)
         {
-            List<string> keys = new List<string>();
-            List<string> titles = new List<string>();
-            if (list != null)
+            List<ServerItem> items = new List<ServerItem>();
+            if (list == null)
+                return items;
+            foreach (object item in list)
             {
-                foreach (object item in list)
+                Dictionary<string, object> entry = item as Dictionary<string, object>;
+                if (entry == null || !entry.ContainsKey("key") || !entry.ContainsKey("provider"))
+                    continue;
+                ServerItem server = new ServerItem();
+                server.Provider = Convert.ToString(entry["provider"]);
+                server.Key = Convert.ToString(entry["key"]);
+                server.Title = entry.ContainsKey("title") ? Convert.ToString(entry["title"])
+                    : server.Key;
+                if (string.IsNullOrEmpty(server.Provider) || string.IsNullOrEmpty(server.Key))
+                    continue;
+                server.ProviderTitle = ProviderTitle(server.Provider);
+                object pingRaw = entry.ContainsKey("ping_ms") ? entry["ping_ms"] : null;
+                if (pingRaw != null)
                 {
-                    Dictionary<string, object> entry = item as Dictionary<string, object>;
-                    if (entry == null || !entry.ContainsKey("key"))
-                        continue;
-                    keys.Add(Convert.ToString(entry["key"]));
-                    titles.Add(entry.ContainsKey("title") ? Convert.ToString(entry["title"])
-                        : Convert.ToString(entry["key"]));
+                    try { server.Ping = Convert.ToInt32(pingRaw); }
+                    catch { server.Ping = null; }
                 }
+                server.Alive = !entry.ContainsKey("alive") || Convert.ToBoolean(entry["alive"]);
+                server.Current = entry.ContainsKey("current") && Convert.ToBoolean(entry["current"]);
+                items.Add(server);
+            }
+            return items;
+        }
+
+        private string ProviderTitle(string key)
+        {
+            string title;
+            if (providerTitles.TryGetValue(key, out title) && !string.IsNullOrEmpty(title))
+                return title;
+            return key;
+        }
+
+        private string ServerRowText(ServerItem server)
+        {
+            string ping = server.Ping.HasValue ? server.Ping.Value + " мс" : "—";
+            return server.ProviderTitle + " · " + server.Title + " · " + ping;
+        }
+
+        private void ApplyServers(System.Collections.ArrayList list)
+        {
+            lastServerList = list;
+            List<ServerItem> all = ParseServerItems(list);
+            List<ServerItem> shown = new List<ServerItem>();
+            if (serversExpanded)
+            {
+                shown.AddRange(all);
+            }
+            else
+            {
+                // Свёрнутый вид: 5 самых быстрых живых + текущий, если он
+                // не попал в пятёрку. Мёртвые узлы здесь не показываем.
+                ServerItem current = null;
+                int aliveCount = 0;
+                foreach (ServerItem server in all)
+                {
+                    if (server.Current)
+                        current = server;
+                    if (!server.Alive)
+                        continue;
+                    aliveCount++;
+                    if (aliveCount <= 5)
+                        shown.Add(server);
+                }
+                if (current != null && current.Alive && !shown.Contains(current))
+                    shown.Add(current);
             }
 
-            string signature = providerKey + "|" + string.Join("|", keys.ToArray());
+            bool showToggle = all.Count > 5;
+            List<string> tags = new List<string>();
+            foreach (ServerItem server in shown)
+                tags.Add(server.Tag);
+            string signature = (serversExpanded ? "E" : "C") + "|" + all.Count + "|"
+                + string.Join("|", tags.ToArray());
             if (signature != serverListSignature)
             {
-                RebuildServerRadios(keys, titles);
+                RebuildServerRadios(shown, showToggle, all.Count);
                 serverListSignature = signature;
             }
 
             serverKeys.Clear();
-            serverKeys.AddRange(keys);
-            bool scrollToCurrent = currentServer != shownServer;
-            shownServer = currentServer;
-            for (int i = 0; i < serverRadios.Count && i < keys.Count; i++)
+            foreach (ServerItem server in all)
+                serverKeys.Add(server.Tag);
+
+            ServerItem shownCurrent = null;
+            foreach (ServerItem server in shown)
             {
-                bool current = keys[i] == currentServer;
-                if (serverRadios[i].Text != titles[i])
-                    serverRadios[i].Text = titles[i];
+                if (server.Current)
+                {
+                    shownCurrent = server;
+                    break;
+                }
+            }
+            bool scrollToCurrent = shownCurrent != null && shownCurrent.Tag != shownServer;
+            shownServer = shownCurrent != null ? shownCurrent.Tag : "";
+            for (int i = 0; i < serverRadios.Count && i < shown.Count; i++)
+            {
+                string text = ServerRowText(shown[i]);
+                bool current = shown[i].Current;
+                if (serverRadios[i].Text != text)
+                    serverRadios[i].Text = text;
                 if (serverRadios[i].IsCurrent != current)
                     serverRadios[i].IsCurrent = current;
                 if (serverRadios[i].Checked != current)
@@ -3308,7 +3415,7 @@ namespace BunnySwitch
             }
         }
 
-        private void RebuildServerRadios(List<string> keys, List<string> titles)
+        private void RebuildServerRadios(List<ServerItem> items, bool showToggle, int total)
         {
             pnlServers.SuspendLayout();
             try
@@ -3319,20 +3426,40 @@ namespace BunnySwitch
                     control.Dispose();
                 pnlServers.Controls.Clear();
                 serverRadios.Clear();
+                btnServersMore = null;
 
-                for (int i = 0; i < keys.Count; i++)
+                for (int i = 0; i < items.Count; i++)
                 {
                     ServerRow row = new ServerRow();
                     row.UiScale = scale;
                     row.SetBounds(0, S(2 + i * 44), S(556), S(44));
-                    row.Text = titles[i];
-                    row.Tag = keys[i];
+                    row.Text = ServerRowText(items[i]);
+                    row.Tag = items[i].Tag;
                     row.CheckedChanged += OnServerChecked;
                     row.Click += OnServerClick;
                     pnlServers.Controls.Add(row);
                     serverRadios.Add(row);
                 }
-                if (keys.Count == 0)
+                if (showToggle)
+                {
+                    BunnyButton more = new BunnyButton();
+                    more.UiScale = scale;
+                    more.Font = F(12, FontStyle.Regular);
+                    more.Text = serversExpanded ? "Свернуть" : "Показать все (" + total + ")";
+                    more.SetBounds(S(12), S(6 + items.Count * 44),
+                        Math.Max(S(60), pnlServers.ClientSize.Width - S(24)), S(36));
+                    more.Click += delegate
+                    {
+                        serversExpanded = !serversExpanded;
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            ApplyServers(lastServerList);
+                        });
+                    };
+                    pnlServers.Controls.Add(more);
+                    btnServersMore = more;
+                }
+                if (items.Count == 0)
                 {
                     Label empty = new Label();
                     empty.Text = "Мост ещё не ответил — список появится через пару секунд.";
@@ -3370,15 +3497,6 @@ namespace BunnySwitch
             });
         }
 
-        // Сервер внутри активного провайдера: мост понимает формат "провайдер:сервер".
-        private void SwitchToServer(string key)
-        {
-            if (string.IsNullOrEmpty(key))
-                return;
-            string provider = string.IsNullOrEmpty(currentProvider) ? "bunny" : currentProvider;
-            SwitchTo(provider + ":" + key);
-        }
-
         private void ApplyProviders(Dictionary<string, object> data)
         {
             string active = data.ContainsKey("provider") ? Convert.ToString(data["provider"]) : "";
@@ -3387,6 +3505,7 @@ namespace BunnySwitch
             updatingProviders = true;
             try
             {
+                providerTitles.Clear();
                 int i = 0;
                 if (list != null)
                 {
@@ -3397,6 +3516,7 @@ namespace BunnySwitch
                             continue;
                         string key = Convert.ToString(p["key"]);
                         string title = p.ContainsKey("title") ? Convert.ToString(p["title"]) : key;
+                        providerTitles[key] = title;
                         bool enabled = !p.ContainsKey("enabled") || Convert.ToBoolean(p["enabled"]);
                         string text = title + (enabled ? "" : " (выкл)");
                         if (i < providerKeys.Count && providerKeys[i] == key)
@@ -3421,11 +3541,8 @@ namespace BunnySwitch
                 if (index >= 0 && cmbProvider.SelectedIndex != index)
                     cmbProvider.SelectedIndex = index;
                 currentProvider = active;
-                string caption = active == "bunny" || cmbProvider.SelectedIndex < 0
-                    ? "Серверы"
-                    : "Серверы — " + Convert.ToString(cmbProvider.Items[cmbProvider.SelectedIndex]);
-                if (lblServersTitle.Text != caption)
-                    lblServersTitle.Text = caption;
+                if (lblServersTitle.Text != "Серверы")
+                    lblServersTitle.Text = "Серверы";
             }
             finally
             {

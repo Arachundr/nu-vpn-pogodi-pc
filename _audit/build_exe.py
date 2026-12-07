@@ -3,9 +3,12 @@ import os
 import subprocess
 import sys
 
-BUILD = r"D:\Programs\BunnySwitch\build"
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+BUILD = os.path.join(ROOT, "build")
 CSC = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-out = sys.argv[1] if len(sys.argv) > 1 else r"..\dist\BunnySwitch.new.exe"
+out = (os.path.abspath(sys.argv[1]) if len(sys.argv) > 1
+       else os.path.join(ROOT, "dist", "BunnySwitch.exe"))
 
 env = dict(os.environ)
 env["PATH"] = r"C:\Windows\System32;C:\Windows"

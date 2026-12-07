@@ -37,6 +37,7 @@ class ControlApiTest(unittest.TestCase):
         self.base, self.settings_path, self.logs = _helpers.make_temp_app()
         self._saved = (bunny_bridge.SETTINGS, bunny_bridge.CONFIG_DIR,
                        bunny_bridge.LOGS_DIR, bunny_bridge.LOG_FILE)
+        self._saved_latency = dict(bunny_bridge._LATENCY)
         # Список Bunny в тестах статический: живой каталог API делает набор
         # серверов непредсказуемым и ходит в сеть.
         self._saved_keys = bunny_bridge.bunny_api.ordered_keys
@@ -74,6 +75,8 @@ class ControlApiTest(unittest.TestCase):
         bunny_bridge.bunny_api.ordered_keys = self._saved_keys
         bunny_bridge.SETTINGS, bunny_bridge.CONFIG_DIR, \
             bunny_bridge.LOGS_DIR, bunny_bridge.LOG_FILE = self._saved
+        bunny_bridge._LATENCY.clear()
+        bunny_bridge._LATENCY.update(self._saved_latency)
         _helpers.remove_tree(self.base)
 
     def _accept_loop(self):
@@ -109,12 +112,43 @@ class ControlApiTest(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["version"], bunny_bridge.VERSION)
         self.assertEqual(data["provider"], "bunny")
-        keys = [item["key"] for item in data["servers"]]
-        self.assertEqual(keys, ["frankfurt", "netherlands_free", "vienna_free"])
+        rows = data["servers"]
+        bunny_keys = sorted(item["key"] for item in rows if item["provider"] == "bunny")
+        self.assertEqual(bunny_keys,
+                         ["frankfurt", "netherlands_free", "vienna_free"])
+        # Список общий: видны узлы всех включённых провайдеров, не только Bunny.
+        self.assertTrue(any(item["provider"] == "browsec" for item in rows), rows)
+        for item in rows:
+            self.assertIn("ping_ms", item)
+            self.assertIn("alive", item)
+            self.assertIn("current", item)
+            self.assertIn("title", item)
+        current = [item for item in rows if item["current"]]
+        self.assertEqual(len(current), 1)
+        self.assertEqual(current[0]["provider"], "bunny")
+        self.assertEqual(current[0]["key"], "frankfurt")
+        expected_best = ({"provider": rows[0]["provider"], "key": rows[0]["key"]}
+                         if rows else None)
+        self.assertEqual(data["best"], expected_best)
         provider_keys = [item["key"] for item in data["providers"]]
         self.assertIn("bunny", provider_keys)
         self.assertIn("browsec", provider_keys)
         self.assertEqual(data["active_conns"], 0)
+
+    def test_candidates_prefer_low_ping(self):
+        bunny_bridge.record_latency("bunny", "vienna_free", True, 30)
+        bunny_bridge.record_latency("bunny", "netherlands_free", True, 160)
+        bunny_bridge.record_latency("bunny", "frankfurt", True, 900)
+        chain = bunny_bridge._candidate_chain()
+        bunny = [server for provider, server in chain if provider == "bunny"]
+        self.assertEqual(bunny, ["vienna_free", "netherlands_free", "frankfurt"])
+        bunny_bridge._NODE_FAILS[("bunny", "vienna_free")] = (2, 1e18)
+        try:
+            chain = bunny_bridge._candidate_chain()
+        finally:
+            bunny_bridge._NODE_FAILS.pop(("bunny", "vienna_free"), None)
+        bunny = [server for provider, server in chain if provider == "bunny"]
+        self.assertEqual(bunny, ["netherlands_free", "frankfurt", "vienna_free"])
 
     def test_switch_server_updates_state_and_settings(self):
         status, body = self.get("/bunny-bridge-switch?server=netherlands_free")
@@ -171,9 +205,17 @@ class ControlApiTest(unittest.TestCase):
         self.assertEqual(status, 200)
         import json
         data = json.loads(body)
-        self.assertEqual(data["provider"], "bunny")
-        self.assertEqual(len(data["servers"]), 3)
-        self.assertTrue(any(p["key"] == "bunny" for p in data["providers"]))
+        bunny = [item for item in data["servers"] if item["provider"] == "bunny"]
+        self.assertEqual(len(bunny), 3)
+        for item in data["servers"]:
+            self.assertIn("ping_ms", item)
+            self.assertIn("alive", item)
+            self.assertIn("current", item)
+        if data["servers"]:
+            self.assertEqual(data["best"], {"provider": data["servers"][0]["provider"],
+                                            "key": data["servers"][0]["key"]})
+        else:
+            self.assertIsNone(data["best"])
 
 
 if __name__ == "__main__":
