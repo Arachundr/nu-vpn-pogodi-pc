@@ -46,6 +46,12 @@ class ControlApiTest(unittest.TestCase):
         _helpers.write_settings(self.settings_path, _test_settings())
         bunny_bridge._INSTALL_ID = ""
         bunny_bridge.load_settings()
+        # build_registry добавляет в реестр провайдеров из умолчаний (rusvpn и
+        # др.), а они ходят в сеть. Тест должен быть без сети: оставляем только
+        # статические bunny и browsec, остальных выключаем.
+        for name, provider in bunny_bridge._providers.items():
+            if name not in ("bunny", "browsec"):
+                provider.enabled = False
 
         # Настоящий TCP-сервер на свободном порту: тот же handle_client,
         # что и в main(), но без health-loop и без os._exit в /stop.

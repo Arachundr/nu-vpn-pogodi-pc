@@ -23,3 +23,4 @@ _audit/test-dist/
 .gradle/
 .idea/
 build/catalog_cache.json
+dist/config/anonvpn_cache.json
