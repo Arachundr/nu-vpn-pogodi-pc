@@ -37,6 +37,11 @@ class ControlApiTest(unittest.TestCase):
         self.base, self.settings_path, self.logs = _helpers.make_temp_app()
         self._saved = (bunny_bridge.SETTINGS, bunny_bridge.CONFIG_DIR,
                        bunny_bridge.LOGS_DIR, bunny_bridge.LOG_FILE)
+        # Список Bunny в тестах статический: живой каталог API делает набор
+        # серверов непредсказуемым и ходит в сеть.
+        self._saved_keys = bunny_bridge.bunny_api.ordered_keys
+        bunny_bridge.bunny_api.ordered_keys = lambda cache_dir=None: [
+            "frankfurt", "netherlands_free", "vienna_free"]
         _helpers.point_bridge_at(bunny_bridge, self.settings_path, self.logs)
         _helpers.write_settings(self.settings_path, _test_settings())
         bunny_bridge._INSTALL_ID = ""
@@ -60,6 +65,7 @@ class ControlApiTest(unittest.TestCase):
         except OSError:
             pass
         self._thread.join(timeout=2)
+        bunny_bridge.bunny_api.ordered_keys = self._saved_keys
         bunny_bridge.SETTINGS, bunny_bridge.CONFIG_DIR, \
             bunny_bridge.LOGS_DIR, bunny_bridge.LOG_FILE = self._saved
         _helpers.remove_tree(self.base)

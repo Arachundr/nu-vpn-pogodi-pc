@@ -16,8 +16,10 @@
 
 import hashlib
 import json
+import os
 import re
 import ssl
+import tempfile
 import threading
 import time
 import urllib.error
@@ -26,7 +28,21 @@ import urllib.request
 
 import bunny_api
 
+CATALOG_URL = ("https://raw.githubusercontent.com/Arachundr/"
+               "nu-vpn-pogodi-catalog/master/servers.json")
+CATALOG_TIMEOUT = 8
+CATALOG_TTL = 1800            # 30 минут — и в памяти, и на диске
+CATALOG_RETRY_PAUSE = 60      # не чаще раза в минуту, если каталога и кэша нет
+
 DEFAULT_PROVIDERS = {
+    "unified": {
+        "type": "unified",
+        "title": "Общий каталог",
+        "enabled": True,
+        "url": CATALOG_URL,
+        "timeout": CATALOG_TIMEOUT,
+        "cache_ttl": CATALOG_TTL,
+    },
     "bunny": {
         "type": "bunny",
         "title": "Bunny VPN",
@@ -53,7 +69,7 @@ DEFAULT_PROVIDERS = {
         "limits": "Общий бесплатный пул, релеи в РФ, выход ЕС, ~700 мс дозвон",
     },
 }
-DEFAULT_FAILOVER = ["bunny", "dp", "browsec", "censor"]
+DEFAULT_FAILOVER = ["unified", "bunny", "dp", "browsec", "censor"]
 
 JSON_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
@@ -292,7 +308,11 @@ class BunnyProvider(Provider):
             install_id, log=log, allow_browser_cache=self.allow_browser_cache)
 
     def servers(self):
-        return [(key, bunny_api.SERVER_TITLES.get(key, key)) for key in bunny_api.SERVERS]
+        try:
+            keys = bunny_api.ordered_keys(None)
+        except Exception:
+            keys = bunny_api.SERVERS
+        return [(key, bunny_api.SERVER_TITLES.get(key, key)) for key in keys]
 
     def get(self, key, force=False):
         try:
@@ -892,6 +912,313 @@ class CensorProvider(Provider):
         return None
 
 
+# ---------------------------------------------------------------- unified
+
+# Источники, узлы которых работают только как HTTPS-прокси на 443.
+UNIFIED_HTTPS_ONLY = ("browsec", "censor")
+
+
+class UnifiedProvider(Provider):
+    """Единый пул узлов из общего каталога (servers.json).
+
+    Каталог — плоский список узлов с полями id, source, key, label, scheme,
+    host, port, needs_auth, exit_ip, ping_ms, status. Берём только status==ok
+    и сортируем по ping_ms (null — в конце). Сессии для bunny/dp берутся у
+    существующих провайдеров по key, censor/browsec — прямо из каталога.
+
+    Сеть не роняет мост: при сбое подставляется дисковый кэш, а если нет и
+    его — servers() просто пуст, get() бросает ProviderError (мост уйдёт на
+    провайдерный failover). Секреты не логируются.
+    """
+
+    type = "unified"
+    scheme = "http"
+    auth = "none"
+    source = "catalog"
+    rotate = "per_session"
+
+    def __init__(self, name, config, install_id=None, log=None):
+        super().__init__(name, config, install_id, log)
+        cfg = self.config
+        self.url = str(cfg.get("url") or CATALOG_URL)
+        try:
+            self.timeout = float(cfg.get("timeout") or CATALOG_TIMEOUT)
+        except (TypeError, ValueError):
+            self.timeout = float(CATALOG_TIMEOUT)
+        if self.timeout <= 0:
+            self.timeout = float(CATALOG_TIMEOUT)
+        try:
+            self.cache_ttl = int(cfg.get("cache_ttl") or CATALOG_TTL)
+        except (TypeError, ValueError):
+            self.cache_ttl = CATALOG_TTL
+        if self.cache_ttl <= 0:
+            self.cache_ttl = CATALOG_TTL
+        try:
+            ttl = int(cfg.get("session_ttl") or JSON_TTL_DEFAULT)
+        except (TypeError, ValueError):
+            ttl = JSON_TTL_DEFAULT
+        self.session_ttl = ttl if ttl > 0 else JSON_TTL_DEFAULT
+        self.cache_path = str(cfg.get("cache_path") or os.path.join(
+            tempfile.gettempdir(), "nuvpn-unified-catalog.json"))
+        self._log = log or (lambda message: None)
+        self._lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
+        self._entries = {}       # id -> entry (только ok)
+        self._order = []         # id по возрастанию ping_ms
+        self._ts = 0.0
+        self._retry_at = 0.0
+        self._cache = {}         # id -> (expires_ts, session)
+        self._registry = {}
+
+    def bind(self, registry):
+        """Подключает реестр, чтобы брать сессии bunny/dp у их провайдеров."""
+        self._registry = dict(registry or {})
+
+    def _delegate(self, source):
+        for name, provider in self._registry.items():
+            if provider is self:
+                continue
+            if name == source and getattr(provider, "type", None) != self.type:
+                return provider
+        wanted = {"bunny": "bunny", "dp": "json_config"}.get(source)
+        if not wanted:
+            return None
+        for provider in self._registry.values():
+            if provider is not self and getattr(provider, "type", None) == wanted:
+                return provider
+        return None
+
+    # -- каталог
+    def _http_catalog(self):
+        request = urllib.request.Request(self.url, headers={"User-Agent": JSON_UA})
+        with urllib.request.urlopen(request, timeout=self.timeout,
+                                    context=_SSL) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+
+    def _read_cache(self):
+        try:
+            with open(self.cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) and data.get("servers") else None
+
+    def _write_cache(self, data):
+        tmp = self.cache_path + ".tmp"
+        try:
+            parent = os.path.dirname(self.cache_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, self.cache_path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def _parse_catalog(self, data):
+        servers = data.get("servers") if isinstance(data, dict) else data
+        if not isinstance(servers, list):
+            raise ProviderError("unified: bad catalog")
+        entries = {}
+        for item in servers:
+            if not isinstance(item, dict) or item.get("status") != "ok":
+                continue
+            source = str(item.get("source") or "").strip().lower()
+            key = str(item.get("key") or "").strip()
+            ident = str(item.get("id") or (f"{source}:{key}" if source else ""))
+            host = item.get("host")
+            port = item.get("port")
+            if not ident or not source or not host or not port:
+                continue
+            try:
+                port_int = int(port)
+            except (TypeError, ValueError):
+                continue
+            if not 0 < port_int < 65536:
+                continue
+            ping = item.get("ping_ms")
+            try:
+                ping = int(ping) if ping is not None else None
+            except (TypeError, ValueError):
+                ping = None
+            entries[ident] = {
+                "id": ident,
+                "source": source,
+                "key": key or ident,
+                "label": str(item.get("label") or ident),
+                "scheme": str(item.get("scheme") or "http").lower(),
+                "host": str(host),
+                "port": port_int,
+                "needs_auth": bool(item.get("needs_auth")),
+                "ping_ms": ping,
+            }
+        return entries
+
+    def _load(self, force=False):
+        now = time.time()
+        with self._lock:
+            if self._entries and not force and now - self._ts < self.cache_ttl:
+                return
+            if not self._entries and now < self._retry_at:
+                return
+        with self._fetch_lock:
+            now = time.time()
+            with self._lock:
+                if self._entries and not force and now - self._ts < self.cache_ttl:
+                    return
+                if not self._entries and now < self._retry_at:
+                    return
+
+            fresh = False
+            try:
+                data = self._http_catalog()
+                fresh = True
+            except Exception as e:
+                self._log(f"unified: каталог недоступен: {type(e).__name__}: {e}")
+                data = self._read_cache()
+
+            entries = {}
+            if data is not None:
+                try:
+                    entries = self._parse_catalog(data)
+                except Exception as e:
+                    self._log(f"unified: битый каталог: {type(e).__name__}: {e}")
+                    data = self._read_cache()
+                    if data is not None:
+                        try:
+                            entries = self._parse_catalog(data)
+                        except Exception:
+                            entries = {}
+
+            if not entries:
+                with self._lock:
+                    self._retry_at = time.time() + CATALOG_RETRY_PAUSE
+                return
+
+            order = sorted(
+                entries,
+                key=lambda ident: (entries[ident]["ping_ms"] is None,
+                                   entries[ident]["ping_ms"] or 0, ident))
+            with self._lock:
+                self._entries = entries
+                self._order = order
+                self._ts = time.time()
+                self._retry_at = 0.0
+            if fresh:
+                self._write_cache(data)
+            self._log(f"unified: узлов в пуле {len(entries)} "
+                      f"({'сеть' if fresh else 'кэш'})")
+
+    def _ensure(self):
+        try:
+            self._load()
+        except Exception as e:
+            self._log(f"unified: загрузка каталога упала: {type(e).__name__}: {e}")
+
+    def servers(self):
+        self._ensure()
+        with self._lock:
+            order = list(self._order)
+            entries = dict(self._entries)
+        return [(ident, entries[ident]["label"]) for ident in order]
+
+    def entry(self, key=None):
+        self._ensure()
+        with self._lock:
+            item = self._entries.get(str(key or ""))
+        return dict(item) if item else None
+
+    def candidates(self, limit=3, exclude=None):
+        """Ближайшие узлы пула по ping_ms (для /bunny-bridge-status)."""
+        self._ensure()
+        skip = set(exclude or [])
+        with self._lock:
+            order = list(self._order)
+            entries = dict(self._entries)
+        out = []
+        for ident in order:
+            if ident in skip:
+                continue
+            item = entries[ident]
+            out.append({"id": ident, "label": item["label"],
+                        "source": item["source"], "ping_ms": item["ping_ms"]})
+            if len(out) >= limit:
+                break
+        return out
+
+    def node_allow_ports(self, key=None):
+        """Порт-политика конкретного узла: censor/browsec — только 443."""
+        item = self.entry(key)
+        if item and item["source"] in UNIFIED_HTTPS_ONLY:
+            return [443]
+        return None
+
+    # -- сессии
+    def _build_session(self, item, force=False):
+        source = item["source"]
+        if source in ("bunny", "dp"):
+            delegate = self._delegate(source)
+            if delegate is None:
+                raise ProviderError(f"unified: провайдер {source} не подключён")
+            session = dict(delegate.get(item["key"], force=force))
+        else:
+            now = time.time()
+            session = {
+                "host": item["host"],
+                "port": item["port"],
+                "username": "",
+                "password": "",
+                "scheme": item["scheme"] or "https",
+                "expires_at": int((now + self.session_ttl) * 1000),
+            }
+        session["source"] = item["id"]
+        session.setdefault("scheme", item["scheme"])
+        return session
+
+    def get(self, key=None, force=False):
+        self._ensure()
+        ident = str(key or "")
+        now = time.time()
+        with self._lock:
+            item = self._entries.get(ident)
+            cached = self._cache.get(ident)
+        if item is None:
+            raise ProviderError(f"unified: узел {ident!r} недоступен")
+        if cached and not force and now < cached[0]:
+            return dict(cached[1])
+        session = self._build_session(item, force=force)
+        with self._lock:
+            self._cache[ident] = (now + self.session_ttl, session)
+        return dict(session)
+
+    def peek(self, key=None):
+        ident = str(key or "")
+        now = time.time()
+        with self._lock:
+            cached = self._cache.get(ident)
+        if cached and now < cached[0]:
+            return dict(cached[1])
+        return None
+
+    def invalidate(self, key=None):
+        with self._lock:
+            if key is None:
+                self._cache.clear()
+            else:
+                self._cache.pop(str(key), None)
+            item = self._entries.get(str(key or ""))
+        if item and item["source"] in ("bunny", "dp"):
+            delegate = self._delegate(item["source"])
+            if delegate is not None:
+                try:
+                    delegate.invalidate(item["key"])
+                except Exception:
+                    pass
+
+
 # ---------------------------------------------------------------- passport
 
 
@@ -1023,6 +1350,11 @@ def build_registry(settings, install_id, log=None):
         # страховка: без bunny_api работать нечему
         registry["bunny"] = BunnyProvider("bunny", DEFAULT_PROVIDERS["bunny"], install_id, log)
         normalized["bunny"] = dict(DEFAULT_PROVIDERS["bunny"])
+
+    # Unified берёт сессии у bunny/dp, поэтому реестр подключаем после сборки.
+    for provider in registry.values():
+        if isinstance(provider, UnifiedProvider):
+            provider.bind(registry)
 
     failover = settings.get("failover")
     if not isinstance(failover, list) or not failover:

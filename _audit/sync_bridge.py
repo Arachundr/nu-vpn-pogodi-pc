@@ -8,7 +8,7 @@ import hashlib
 import os
 import shutil
 
-ROOT = r"D:\Programs\BunnySwitch"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAMES = ("bunny_bridge.py", "bunny_api.py", "providers.py", "selftest.py")
 
 

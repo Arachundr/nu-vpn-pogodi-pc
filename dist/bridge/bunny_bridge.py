@@ -14,6 +14,7 @@ HTTP-прокси Bunny. Сессия берётся из API (без брауз
     GET /bunny-bridge-stop                  -> остановить мост
 """
 
+import argparse
 import base64
 import json
 import os
@@ -49,6 +50,7 @@ CHECK_TIMEOUT = 8
 CHECK_HOST = "www.gstatic.com"
 CHECK_PORT = 443
 FAILS_TO_SWITCH = 2
+NODE_PAUSE_SEC = 600         # узел, упавший 2 раза подряд, отдыхает 10 минут
 LOG_THROTTLE_SEC = 30        # не чаще одной строки на ключ за этот интервал
 
 MAX_CONNS = 256              # одновременных клиентских соединений через мост
@@ -76,6 +78,7 @@ _providers = {}          # name -> provider
 _settings = {}           # последний нормализованный settings.json
 _INSTALL_ID = ""
 _LOG_THROTTLE = {}       # ключ -> (время последней записи, сколько повторов скрыто)
+_NODE_FAILS = {}         # (провайдер, узел) -> [подряд, пауза_до]
 
 
 # ---------------------------------------------------------------- utils
@@ -252,6 +255,31 @@ def next_server(key):
     except ValueError:
         return keys[0] if keys else ""
     return keys[(index + 1) % len(keys)]
+
+
+def note_node_result(provider_key, server_key, ok):
+    """Счётчик подряд идущих отказов узла; 2 подряд — пауза 10 минут."""
+    key = (provider_key, server_key)
+    with _lock:
+        if ok:
+            _NODE_FAILS.pop(key, None)
+            return
+        fails, pause_until = _NODE_FAILS.get(key, (0, 0.0))
+        fails += 1
+        if fails >= FAILS_TO_SWITCH:
+            pause_until = time.time() + NODE_PAUSE_SEC
+        _NODE_FAILS[key] = (fails, pause_until)
+
+
+def node_paused(provider_key, server_key):
+    key = (provider_key, server_key)
+    now = time.time()
+    with _lock:
+        fails, pause_until = _NODE_FAILS.get(key, (0, 0.0))
+        if pause_until and now >= pause_until:
+            _NODE_FAILS.pop(key, None)
+            return False
+        return bool(pause_until and now < pause_until)
 
 
 def _candidate_chain():
@@ -449,29 +477,44 @@ def upstream_timeout(provider_key):
     return CONNECT_TIMEOUT
 
 
-def port_error(provider_key, target_port):
+def port_error(provider_key, target_port, server_key=None):
     """Отказ по порту как текст (None — порт разрешён). Лог с подавлением повторов.
 
     Отказ по порту — это решение паспорта, а не сбой узла: сессию не
-    инвалидирует и фейлом не считается.
+    инвалидирует и фейлом не считается. У unified-провайдера политика
+    зависит от узла (censor/browsec — только 443).
     """
     try:
         prov = get_provider(provider_key)
     except Exception:
         return None
-    if providers.port_allowed(prov, target_port):
-        return None
+    allowed = None
+    if server_key is not None and hasattr(prov, "node_allow_ports"):
+        try:
+            allowed = prov.node_allow_ports(server_key)
+        except Exception:
+            allowed = None
+    if allowed is None:
+        if providers.port_allowed(prov, target_port):
+            return None
+        allowed = prov.allow_ports
+    else:
+        try:
+            if int(target_port) in [int(item) for item in allowed]:
+                return None
+        except (TypeError, ValueError):
+            pass
     log_throttled(
-        ("port", provider_key, target_port),
-        f"port blocked: provider={provider_key} port={target_port} "
-        f"allow_ports={prov.allow_ports}")
-    return (f"{provider_key}: порт {target_port} не разрешён паспортом "
-            f"(allow_ports={prov.allow_ports})")
+        ("port", provider_key, server_key, target_port),
+        f"port blocked: provider={provider_key} server={server_key} "
+        f"port={target_port} allow_ports={allowed}")
+    return (f"{provider_key}:{server_key}: порт {target_port} не разрешён "
+            f"(allow_ports={allowed})")
 
 
-def check_port(provider_key, target_port):
+def check_port(provider_key, target_port, server_key=None):
     """Строгая проверка порта для мест, где нужен именно отказ (бросает)."""
-    message = port_error(provider_key, target_port)
+    message = port_error(provider_key, target_port, server_key)
     if message:
         raise RuntimeError(message)
 
@@ -490,7 +533,9 @@ def _next_usable_candidate(tried, target_port):
         except Exception:
             return None, notes
         tried.append(cand)
-        note = port_error(cand[0], target_port)
+        if node_paused(cand[0], cand[1]):
+            continue
+        note = port_error(cand[0], target_port, cand[1])
         if note is None:
             return cand, notes
         notes.append(note)
@@ -505,7 +550,7 @@ def open_tunnel(target_host, target_port):
     """
     provider = current_provider()
     server = current_server()
-    port_note = port_error(provider, target_port)
+    port_note = port_error(provider, target_port, server)
     current_usable = port_note is None
     last = port_note or "unknown"
 
@@ -513,8 +558,10 @@ def open_tunnel(target_host, target_port):
         for attempt in range(RETRIES):
             try:
                 session = get_session(provider, server, force=(attempt > 0))
-                return dial_upstream(provider, session, target_host, target_port,
-                                     timeout=upstream_timeout(provider)), server
+                upstream = dial_upstream(provider, session, target_host, target_port,
+                                         timeout=upstream_timeout(provider))
+                note_node_result(provider, server, True)
+                return upstream, server
             except Exception as e:
                 last = str(e)
                 with _lock:
@@ -526,6 +573,7 @@ def open_tunnel(target_host, target_port):
                     except Exception:
                         pass
                 time.sleep(RETRY_PAUSE)
+        note_node_result(provider, server, False)
 
     with _lock:
         auto = _state["autoswitch"]
@@ -533,7 +581,7 @@ def open_tunnel(target_host, target_port):
         tried = [(provider, server)]
         port_notes = []
         attempted = False
-        for _step in range(3):
+        for _step in range(5):
             cand, notes = _next_usable_candidate(tried, target_port)
             port_notes.extend(notes)
             if cand is None:
@@ -543,11 +591,13 @@ def open_tunnel(target_host, target_port):
                 session = get_session(cand[0], cand[1], force=True)
                 upstream = dial_upstream(cand[0], session, target_host, target_port,
                                          timeout=upstream_timeout(cand[0]))
+                note_node_result(cand[0], cand[1], True)
                 switch_target(cand[0], cand[1], reason="auto after failure")
                 return upstream, cand[1]
             except Exception as e:
                 last = f"{last}; fallback {cand[0]}:{cand[1]}: {e}"
                 log(f"fallback {cand[0]}:{cand[1]} failed: {e}")
+                note_node_result(cand[0], cand[1], False)
                 try:
                     get_provider(cand[0]).invalidate()
                 except Exception:
@@ -593,21 +643,23 @@ def check_current():
         auto = _state["autoswitch"]
     if not ok:
         log(f"health {provider}:{server}: FAIL {error} (fails={fails})")
+        note_node_result(provider, server, False)
         if auto and fails >= FAILS_TO_SWITCH:
             tried = [(provider, server)]
-            for _step in range(3):
-                try:
-                    cand = next_candidate(tried)
-                except Exception:
+            for _step in range(5):
+                cand, _notes = _next_usable_candidate(tried, CHECK_PORT)
+                if cand is None:
                     break
-                tried.append(cand)
                 ok2, _latency2, error2 = probe_server(
                     cand[1], provider_key=cand[0], force=True)
+                note_node_result(cand[0], cand[1], ok2)
                 log(f"health switch {provider}:{server} -> {cand[0]}:{cand[1]}: "
                     f"{ok2} {error2}")
                 if ok2:
                     switch_target(cand[0], cand[1], reason="health")
                     break
+    else:
+        note_node_result(provider, server, True)
     return ok
 
 
@@ -649,6 +701,7 @@ def switch_target(provider_key, server_key, reason=""):
         pass
     if same:
         return True
+    note_node_result(provider_key, server_key, True)
     save_settings()
     log(f"switch to {provider_key}:{server_key} ({reason or 'manual'})")
     return True
@@ -703,6 +756,20 @@ def status_payload():
     servers = []
     server_title = server
     providers_list = []
+    candidates = []
+    node_source = None
+    if current is not None and hasattr(current, "entry"):
+        try:
+            item = current.entry(server)
+            if item:
+                node_source = item.get("source")
+        except Exception:
+            node_source = None
+    if current is not None and hasattr(current, "candidates"):
+        try:
+            candidates = current.candidates(limit=3, exclude={server})
+        except Exception:
+            candidates = []
     try:
         servers = [{"key": key, "title": srv_title, "current": key == server}
                    for key, srv_title in current.servers()]
@@ -740,7 +807,9 @@ def status_payload():
         "host": host,
         "port": port,
         "expires_in": expires_in,
-        "source": source,
+        "source": source or node_source,
+        "node_source": node_source,
+        "candidates": candidates,
         "latency_ms": latency,
         "last_check": last_check,
         "fails": fails,
@@ -1011,8 +1080,31 @@ def is_our_bridge(timeout=1.5):
         return False
 
 
-def main():
+def configure(port=None, config_path=None):
+    """Переопределяет порт/конфиг (нужно для второго экземпляра моста)."""
+    global PORT, LISTEN, SETTINGS, CONFIG_DIR, INSTALL_ID, LOGS_DIR, LOG_FILE
+    if port:
+        PORT = int(port)
+    LISTEN = ("127.0.0.1", PORT)
+    if config_path:
+        SETTINGS = os.path.abspath(config_path)
+        CONFIG_DIR = os.path.dirname(SETTINGS)
+        INSTALL_ID = os.path.join(CONFIG_DIR, "install_id.txt")
+        LOGS_DIR = os.path.join(os.path.dirname(CONFIG_DIR), "logs")
+        LOG_FILE = os.path.join(LOGS_DIR, "bridge.log")
+
+
+def main(argv=None):
     global _INSTALL_ID
+    parser = argparse.ArgumentParser(
+        prog="bunny_bridge.py",
+        description="Локальный HTTP-прокси моста BunnySwitch.")
+    parser.add_argument("--port", type=int, default=PORT,
+                        help="порт моста (по умолчанию 8899)")
+    parser.add_argument("--config", default=SETTINGS,
+                        help="путь к settings.json (по умолчанию config/settings.json)")
+    args = parser.parse_args(argv)
+    configure(args.port, args.config)
     os.makedirs(CONFIG_DIR, exist_ok=True)
     os.makedirs(LOGS_DIR, exist_ok=True)
     _INSTALL_ID = bunny_api.get_install_id(INSTALL_ID)
