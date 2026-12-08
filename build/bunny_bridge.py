@@ -7,7 +7,9 @@ HTTP-прокси Bunny. Сессия берётся из API (без брауз
 Управление по HTTP (тот же порт):
     GET /bunny-bridge-ping                  -> "OK BunnySwitch bridge v3"
     GET /bunny-bridge-status                -> JSON со статусом
-    GET /bunny-bridge-servers               -> JSON со списком серверов
+    GET /bunny-bridge-servers               -> JSON со списком серверов и мест
+    GET /bunny-bridge-places                -> JSON со списком мест
+    GET /bunny-bridge-diag                  -> проверка Telegram через текущий прокси
     GET /bunny-bridge-switch?server=KEY     -> переключить сервер
     GET /bunny-bridge-autoswitch?on=1|0     -> включить/выключить автопереключение
     GET /bunny-bridge-check                 -> принудительная проверка текущего сервера
@@ -24,7 +26,9 @@ import ssl
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -56,6 +60,30 @@ PING_INTERVAL = 300          # фоновый замер задержек все
 PING_START_DELAY = 20        # первый замер — через 20 секунд после старта моста
 PING_LIMIT = 40              # сколько узлов проверять за один проход
 PING_PARALLEL = 8            # сколько проверок идёт одновременно
+AUTOCONNECT_PROBES = 8       # сколько узлов прозвонить на холодном старте
+DIAG_TIMEOUT = 8             # таймаут проверки api.ipify/t.me/telegram
+DIAG_TARGETS = ("https://api.ipify.org", "https://t.me", "https://web.telegram.org")
+
+PLACE_SHORT = {
+    "bunny": "BN", "censor": "CT", "dp": "DP",
+    "rusvpn": "RV", "anonvpn": "AV", "browsec": "BR",
+}
+ANON_PLACES = {
+    "SE": "Швеция", "FI": "Финляндия", "US": "США",
+    "GB": "Британия", "PL": "Польша", "DE": "Германия",
+    "NL": "Нидерланды",
+}
+KNOWN_PLACES = ("Германия", "Россия", "Нидерланды", "Австрия", "Латвия",
+                "Швеция", "Финляндия", "США", "Британия", "Польша",
+                "Великобритания")
+PROVIDER_PRIORITY = {
+    "bunny": 0, "censor": 1, "dp": 2, "rusvpn": 3,
+    "anonvpn": 4, "browsec": 5, "unified": 6,
+}
+BROWSEC_PLACES = {
+    code: title.replace("Browsec ", "")
+    for code, title in getattr(providers, "BROWSEC_COUNTRY_TITLES", {}).items()
+}
 
 MAX_CONNS = 256              # одновременных клиентских соединений через мост
 TUNNEL_IDLE_SEC = 900        # 15 мин полной тишины в туннеле — считаем мёртвым
@@ -790,6 +818,268 @@ def server_rows():
     return rows
 
 
+def _place_source(provider, key, title):
+    """Источник узла, в том числе внутри ключей общего каталога."""
+    text = f"{provider} {key} {title}".lower()
+    if "censor" in text or "ct-relay" in text:
+        return "censor"
+    if "browsec" in text:
+        return "browsec"
+    if provider == "anonvpn" or "anonvpn" in text:
+        return "anonvpn"
+    if "rusvpn" in text:
+        return "rusvpn"
+    if (provider == "dp" or "vpg" in text or key.startswith("dp:")
+            or ":dp:" in text or text.endswith(":dp")):
+        return "dp"
+    if "bunny" in text or "frankfurt" in text or "netherlands" in text or "vienna" in text:
+        return "bunny"
+    return provider
+
+
+def _place_of(provider, key, title):
+    """Русское название места и короткий знак источника (как в Android 2.9)."""
+    source = _place_source(provider, key, title)
+    short = PLACE_SHORT.get(source, "UN")
+    parts = [part.strip() for part in str(title).split("·")]
+    if len(parts) >= 2 and parts[0] in KNOWN_PLACES:
+        place = "Британия" if parts[0] == "Великобритания" else parts[0]
+        if parts[1] in set(PLACE_SHORT.values()):
+            short = parts[1]
+        return place, short
+
+    text = f"{title} {key}".lower()
+    if source == "anonvpn":
+        place = ANON_PLACES.get(str(title).strip()[:2].upper(), "Другое")
+    elif source == "censor":
+        place = "Россия"
+    elif source == "dp":
+        place = "Россия"
+    elif source == "browsec":
+        place = (BROWSEC_PLACES.get(str(key).strip().lower())
+                 or str(title).replace("Browsec ", "").split(" · ")[0] or "Другое")
+    elif "frankfurt" in text or "франкфурт" in text:
+        place = "Германия"
+    elif "netherlands" in text or "нидерланды" in text:
+        place = "Нидерланды"
+    elif "vienna" in text or "wien" in text or "австри" in text:
+        place = "Австрия"
+    elif "германия" in text or "germany" in text or "de-" in text:
+        place = "Германия"
+    elif "россия" in text or "russia" in text or "ru-" in text:
+        place = "Россия"
+    else:
+        place = "Другое"
+    return place, short
+
+
+def _node_address(provider, key):
+    """Адрес лучшего узла из кэша сессии или каталога (без сети и паролей)."""
+    session = None
+    try:
+        session = provider.peek(key)
+    except Exception:
+        pass
+    if session:
+        return session.get("host"), session.get("port")
+    try:
+        item = provider.entry(key) if hasattr(provider, "entry") else None
+    except Exception:
+        item = None
+    if item:
+        return item.get("host"), item.get("port")
+    return None, None
+
+
+def place_rows(rows=None):
+    """Список мест: одна строка на place+short без дублей host:port."""
+    rows = server_rows() if rows is None else rows
+    groups = {}
+    for row in rows:
+        place, short = _place_of(row["provider"], row["key"], row["title"])
+        groups.setdefault((place, short), []).append(row)
+
+    places = []
+    for (place, short), group in groups.items():
+        nodes = []
+        clusters = {}
+        for index, row in enumerate(group):
+            host, port = _node_address(_providers.get(row["provider"]), row["key"])
+            address = (host, port) if host else None
+            nodes.append({"row": row, "host": host, "port": port, "address": address})
+            if address is not None:
+                clusters.setdefault(address, []).append(index)
+
+        representatives = {}
+        for address, indexes in clusters.items():
+            alive = [index for index in indexes if nodes[index]["row"]["alive"]]
+            representatives[address] = min(
+                alive or indexes,
+                key=lambda index: (PROVIDER_PRIORITY.get(
+                    nodes[index]["row"]["provider"], 99), index))
+
+        alive_nodes = [node for node in nodes if node["row"]["alive"]]
+        if alive_nodes:
+            measured = [node for node in alive_nodes
+                        if node["row"]["ping_ms"] is not None]
+            best = (min(measured, key=lambda node: node["row"]["ping_ms"])
+                    if measured else alive_nodes[0])
+        else:
+            best = nodes[0]
+        rep = nodes[representatives[best["address"]]] if best["address"] else best
+        provider_names = sorted(
+            {node["row"]["provider"] for node in nodes},
+            key=lambda name: (PROVIDER_PRIORITY.get(name, 99), name))
+
+        places.append({
+            "provider": rep["row"]["provider"],
+            "place": place,
+            "short": short,
+            "name": f"{place} · {short}",
+            "best_key": rep["row"]["key"],
+            "best_title": rep["row"]["title"],
+            "host": rep["host"],
+            "port": rep["port"],
+            "ping_ms": best["row"]["ping_ms"],
+            "alive": best["row"]["alive"],
+            "total": len({representatives.get(node["address"], index)
+                          for index, node in enumerate(nodes)}),
+            "providers": provider_names,
+            "current": any(node["row"]["current"] for node in nodes),
+        })
+
+    def rank(place):
+        if not place["alive"]:
+            return (2, 0)
+        if place["ping_ms"] is None:
+            return (1, 0)
+        return (0, place["ping_ms"])
+
+    places.sort(key=rank)
+    return places
+
+
+def autoconnect_best():
+    """Холодный старт: взять лучший живой узел, если сохранённый не измерен."""
+    rows = server_rows()
+    if not rows:
+        return False
+    with _lock:
+        provider, server = _state["provider"], _state["server"]
+    current = next((row for row in rows
+                    if row["provider"] == provider and row["key"] == server), None)
+    if current and current["alive"] and current["ping_ms"] is not None:
+        return False
+    candidates = [row for row in rows if row["alive"]]
+    if not candidates:
+        return False
+    if not any(row["ping_ms"] is not None for row in candidates):
+        threads = [threading.Thread(target=_quiet_probe,
+                                    args=(row["provider"], row["key"]), daemon=True)
+                   for row in candidates[:AUTOCONNECT_PROBES]]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        candidates = [row for row in server_rows() if row["alive"]]
+
+    def rank(row):
+        ping = row["ping_ms"]
+        measured = ping is not None
+        if not measured:
+            ping = _catalog_ping(row["provider"], row["key"])
+            if ping is None:
+                ping = 10 ** 9
+        return (ping, 0 if measured else 1)
+
+    best = min(candidates, key=rank)
+    if best["provider"] == provider and best["key"] == server:
+        return False
+    return switch_target(best["provider"], best["key"], reason="autoconnect")
+
+
+def _catalog_ping(provider_key, server_key):
+    try:
+        item = _providers[provider_key].entry(server_key)
+    except Exception:
+        return None
+    if not item:
+        return None
+    try:
+        return int(item["ping_ms"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def places_payload():
+    places = place_rows()
+    current = next((row["place"] for row in places if row["current"]), None)
+    with _lock:
+        auto = _state["autoswitch"]
+    return {"places": places, "current_place": current, "autoswitch": auto}
+
+
+def diag_payload():
+    """Проверка выхода в интернет через текущий узел, без паролей в ответе."""
+    with _lock:
+        provider, server = _state["provider"], _state["server"]
+    current = f"{provider}:{server}"
+    session = None
+    try:
+        session = get_session(provider, server)
+    except Exception as e:
+        return {
+            "ok": False, "current": current, "provider": provider, "server": server,
+            "exit_ip": None, "error": f"{type(e).__name__}: {e}",
+            "checks": {url: {"ok": False, "code": None, "ms": None, "error": "нет сессии"}
+                       for url in DIAG_TARGETS},
+        }
+
+    scheme = str(session.get("scheme") or "http").lower()
+    host, port = session.get("host"), session.get("port")
+    password = str(session.get("password") or "")
+    user = urllib.parse.quote(str(session.get("username") or ""), safe="")
+    auth = f"{user}:{urllib.parse.quote(password, safe='')}@" if (user or password) else ""
+    proxy_url = f"{scheme}://{auth}{host}:{port}"
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+
+    def clean(text):
+        return str(text).replace(password, "***") if password else str(text)
+
+    checks = {}
+    exit_ip = None
+    for url in DIAG_TARGETS:
+        started = time.time()
+        try:
+            with opener.open(urllib.request.Request(url), timeout=DIAG_TIMEOUT) as response:
+                code = response.getcode()
+                body = response.read(2048).decode("utf-8", "replace").strip()
+                checks[url] = {"ok": 200 <= code < 400, "code": code,
+                               "ms": int((time.time() - started) * 1000), "error": ""}
+                if url == DIAG_TARGETS[0]:
+                    exit_ip = body[:64]
+        except urllib.error.HTTPError as e:
+            try:
+                e.close()
+            except Exception:
+                pass
+            checks[url] = {"ok": 400 <= e.code < 500, "code": e.code,
+                           "ms": int((time.time() - started) * 1000),
+                           "error": clean(e.reason)}
+        except Exception as e:
+            checks[url] = {"ok": False, "code": None,
+                           "ms": int((time.time() - started) * 1000),
+                           "error": clean(f"{type(e).__name__}: {e}")}
+
+    return {
+        "ok": all(item["ok"] for item in checks.values()),
+        "current": current, "provider": provider, "server": server,
+        "exit_ip": exit_ip if checks and checks[DIAG_TARGETS[0]]["ok"] else None,
+        "checks": checks,
+    }
+
+
 def _ping_targets():
     """До PING_LIMIT узлов, по кругу между провайдерами, без паузы и текущего.
 
@@ -1006,7 +1296,16 @@ def handle_control(client, line):
         servers = server_rows()
         best = ({"provider": servers[0]["provider"], "key": servers[0]["key"]}
                 if servers else None)
-        respond_json(client, {"servers": servers, "best": best})
+        respond_json(client, {"servers": servers, "best": best,
+                              "places": place_rows(servers)})
+        return True
+
+    if path.startswith("/bunny-bridge-places"):
+        respond_json(client, places_payload())
+        return True
+
+    if path.startswith("/bunny-bridge-diag"):
+        respond_json(client, diag_payload())
         return True
 
     if path.startswith("/bunny-bridge-switch"):
@@ -1249,6 +1548,8 @@ def main(argv=None):
     if is_our_bridge():
         print("bridge already running")
         return 0
+
+    autoconnect_best()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:

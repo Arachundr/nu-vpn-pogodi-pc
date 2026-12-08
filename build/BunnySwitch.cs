@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -20,6 +21,8 @@ namespace BunnySwitch
         [STAThread]
         private static void Main()
         {
+            try { Console.OutputEncoding = new UTF8Encoding(false); }
+            catch { }
             string[] args = Environment.GetCommandLineArgs();
             bool retried = Array.IndexOf(args, "--elevated-retry") >= 0;
             bool noElevate = Environment.GetEnvironmentVariable("BUNNY_NO_ELEVATE") == "1";
@@ -312,25 +315,69 @@ namespace BunnySwitch
     /// Всё в логических пикселях 96 dpi; масштаб применяется через UiScale.</summary>
     internal static class Theme
     {
-        public static readonly Color Bg = Color.FromArgb(239, 243, 248);
-        public static readonly Color Sidebar = Color.FromArgb(19, 31, 53);
-        public static readonly Color Bar = Color.FromArgb(22, 35, 63);
-        public static readonly Color Card = Color.White;
-        public static readonly Color Border = Color.FromArgb(226, 233, 242);
-        public static readonly Color Text = Color.FromArgb(34, 49, 75);
-        public static readonly Color Muted = Color.FromArgb(107, 122, 141);
-        public static readonly Color OnDark = Color.FromArgb(199, 212, 230);
-        public static readonly Color OnDarkDim = Color.FromArgb(127, 144, 172);
-        public static readonly Color Accent = Color.FromArgb(245, 166, 35);
-        public static readonly Color Accent2 = Color.FromArgb(15, 118, 110);
-        public static readonly Color ChipBg = Color.FromArgb(230, 242, 241);
-        public static readonly Color Ok = Color.FromArgb(47, 168, 79);
-        public static readonly Color Warn = Color.FromArgb(225, 161, 0);
-        public static readonly Color Bad = Color.FromArgb(209, 67, 67);
-        public static readonly Color RowHover = Color.FromArgb(244, 248, 252);
-        public static readonly Color RowSel = Color.FromArgb(240, 247, 246);
-        public static readonly Color Tile = Color.FromArgb(27, 43, 69);
-        public static readonly Color TileHover = Color.FromArgb(34, 52, 82);
+        public static readonly Color Bg = Color.FromArgb(255, 238, 220);
+        public static readonly Color BgDeep = Color.FromArgb(251, 220, 192);
+        public static readonly Color Card = Color.FromArgb(255, 252, 246);
+        public static readonly Color Ink = Color.FromArgb(58, 39, 24);
+        public static readonly Color Secondary = Color.FromArgb(110, 87, 68);
+        public static readonly Color Accent = Color.FromArgb(217, 84, 43);
+        public static readonly Color Sea = Color.FromArgb(47, 125, 106);
+        public static readonly Color Live = Color.FromArgb(55, 151, 107);
+        public static readonly Color RowSel = Color.FromArgb(251, 233, 200);
+        public static readonly Color Error = Color.FromArgb(162, 44, 28);
+
+        public static readonly Color Sidebar = BgDeep;
+        public static readonly Color Bar = BgDeep;
+        public static readonly Color Border = BgDeep;
+        public static readonly Color Text = Ink;
+        public static readonly Color Muted = Secondary;
+        public static readonly Color OnDark = Secondary;
+        public static readonly Color OnDarkDim = Secondary;
+        public static readonly Color Accent2 = Sea;
+        public static readonly Color ChipBg = RowSel;
+        public static readonly Color Ok = Live;
+        public static readonly Color Warn = Accent;
+        public static readonly Color Bad = Error;
+        public static readonly Color RowHover = BgDeep;
+        public static readonly Color Tile = BgDeep;
+        public static readonly Color TileHover = RowSel;
+
+        private static readonly PrivateFontCollection Fonts = new PrivateFontCollection();
+        private static readonly Dictionary<string, string> FontFamilies =
+            new Dictionary<string, string>();
+
+        static Theme()
+        {
+            string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "fonts");
+            string[] files = { "nunito_regular.ttf", "nunito_semibold.ttf", "nunito_bold.ttf",
+                               "comfortaa_regular.ttf", "comfortaa_bold.ttf" };
+            foreach (string file in files)
+            {
+                if (!File.Exists(Path.Combine(dir, file)))
+                    continue;
+                try
+                {
+                    Fonts.AddFontFile(Path.Combine(dir, file));
+                    if (Fonts.Families.Length == 0)
+                        continue;
+                    string name = Fonts.Families[Fonts.Families.Length - 1].Name;
+                    string logical = Path.GetFileNameWithoutExtension(file).ToLowerInvariant();
+                    FontFamilies[logical] = name;
+                    string prefix = logical.StartsWith("nunito", StringComparison.Ordinal)
+                        ? "nunito" : "comfortaa";
+                    if (!FontFamilies.ContainsKey(prefix))
+                        FontFamilies[prefix] = name;
+                }
+                catch { }
+            }
+        }
+
+        public static string FontFamily(string logical)
+        {
+            string name;
+            return FontFamilies.TryGetValue(logical, out name) && !string.IsNullOrEmpty(name)
+                ? name : "Segoe UI";
+        }
 
         public static GraphicsPath Round(Rectangle r, int radius)
         {
@@ -355,7 +402,7 @@ namespace BunnySwitch
     {
         public float UiScale = 1f;
         public Color FillColor = Theme.Card;
-        public Color LineColor = Theme.Border;
+        public Color LineColor = Theme.Ink;
         public int Radius = 14;
 
         public BunnyCard()
@@ -369,12 +416,23 @@ namespace BunnySwitch
         {
             e.Graphics.Clear(BackColor);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            Rectangle r = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
-            using (GraphicsPath path = Theme.Round(r, (int)Math.Round(Radius * UiScale)))
+            int d = Math.Max(1, (int)Math.Round(3 * UiScale));
+            Rectangle r = new Rectangle(0, 0,
+                Math.Max(1, Width - d - 1), Math.Max(1, Height - d - 1));
+            Rectangle shadow = new Rectangle(d, d,
+                Math.Max(1, Width - d - 1), Math.Max(1, Height - d - 1));
+            using (GraphicsPath shade = Theme.Round(shadow,
+                (int)Math.Round(Radius * UiScale)))
+            using (SolidBrush shadeBrush = new SolidBrush(Color.FromArgb(64,
+                Theme.Ink.R, Theme.Ink.G, Theme.Ink.B)))
+                e.Graphics.FillPath(shadeBrush, shade);
+
+            using (GraphicsPath path = Theme.Round(r,
+                (int)Math.Round(Radius * UiScale)))
             {
                 using (SolidBrush fill = new SolidBrush(FillColor))
                     e.Graphics.FillPath(fill, path);
-                using (Pen pen = new Pen(LineColor))
+                using (Pen pen = new Pen(LineColor, Math.Max(1f, 2f * UiScale)))
                     e.Graphics.DrawPath(pen, path);
             }
         }
@@ -384,11 +442,11 @@ namespace BunnySwitch
     internal class BunnyButton : Button
     {
         public float UiScale = 1f;
-        public Color Fill = Color.White;
-        public Color FillHover = Color.FromArgb(244, 248, 252);
-        public Color FillPress = Color.FromArgb(232, 240, 248);
-        public Color TextColor = Theme.Text;
-        public Color LineColor = Theme.Border;
+        public Color Fill = Theme.Accent;
+        public Color FillHover = Color.FromArgb(230, 96, 51);
+        public Color FillPress = Color.FromArgb(180, 64, 30);
+        public Color TextColor = Theme.Card;
+        public Color LineColor = Theme.Ink;
         public Color Surface = Theme.Card;
         public int Radius = 10;
         private bool hover;
@@ -408,19 +466,19 @@ namespace BunnySwitch
         public void MakeAccent()
         {
             Fill = Theme.Accent;
-            FillHover = Color.FromArgb(255, 181, 58);
-            FillPress = Color.FromArgb(226, 148, 20);
-            TextColor = Color.FromArgb(20, 33, 58);
-            LineColor = Theme.Accent;
+            FillHover = Color.FromArgb(230, 96, 51);
+            FillPress = Color.FromArgb(180, 64, 30);
+            TextColor = Theme.Card;
+            LineColor = Theme.Ink;
         }
 
         public void MakeDark()
         {
-            Fill = Color.FromArgb(34, 49, 78);
-            FillHover = Color.FromArgb(46, 65, 99);
-            FillPress = Color.FromArgb(28, 41, 66);
-            TextColor = Theme.OnDark;
-            LineColor = Color.FromArgb(51, 69, 106);
+            Fill = Color.Transparent;
+            FillHover = Theme.RowSel;
+            FillPress = Theme.BgDeep;
+            TextColor = Theme.Ink;
+            LineColor = Theme.Ink;
         }
 
         protected override void OnMouseEnter(EventArgs e)
@@ -464,19 +522,16 @@ namespace BunnySwitch
             g.Clear(Surface);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             bool disabled = !Enabled;
-            Color fill = disabled ? Color.FromArgb(238, 242, 247)
+            Color fill = disabled ? Theme.RowHover
                 : (press ? FillPress : (hover ? FillHover : Fill));
-            Color text = disabled ? Color.FromArgb(160, 170, 184) : TextColor;
+            Color text = disabled ? Theme.Secondary : TextColor;
             Rectangle r = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
             using (GraphicsPath path = Theme.Round(r, (int)Math.Round(Radius * UiScale)))
             {
                 using (SolidBrush brush = new SolidBrush(fill))
                     g.FillPath(brush, path);
-                if (!disabled && LineColor != Surface)
-                {
-                    using (Pen pen = new Pen(LineColor))
-                        g.DrawPath(pen, path);
-                }
+                using (Pen pen = new Pen(LineColor, Math.Max(1f, 1.5f * UiScale)))
+                    g.DrawPath(pen, path);
             }
             TextRenderer.DrawText(g, Text, Font, r, text,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
@@ -556,8 +611,8 @@ namespace BunnySwitch
         public float UiScale = 1f;
         public Color Surface = Theme.Card;
         public Color TextColor = Theme.OnDark;
-        public Color TrackOn = Theme.Accent;
-        public Color TrackOff = Color.FromArgb(60, 78, 108);
+        public Color TrackOn = Theme.Sea;
+        public Color TrackOff = Theme.Secondary;
         public string SubText = "";
         private bool hover;
 
@@ -595,13 +650,13 @@ namespace BunnySwitch
             int x = S(2);
             int y = SubText.Length > 0 ? S(4) : (Height - trackH) / 2;
             Rectangle track = new Rectangle(x, y, trackW, trackH);
-            Color trackColor = Checked ? TrackOn : (hover ? Color.FromArgb(72, 92, 124) : TrackOff);
+            Color trackColor = Checked ? TrackOn : (hover ? Theme.Sea : TrackOff);
             using (GraphicsPath path = Theme.Round(track, trackH / 2))
             using (SolidBrush brush = new SolidBrush(trackColor))
                 g.FillPath(brush, path);
             int knob = trackH - S(4);
             int knobX = Checked ? track.Right - knob - S(2) : track.X + S(2);
-            using (SolidBrush knobBrush = new SolidBrush(Checked ? Color.FromArgb(20, 33, 58) : Color.FromArgb(225, 233, 243)))
+            using (SolidBrush knobBrush = new SolidBrush(Theme.Card))
                 g.FillEllipse(knobBrush, knobX, track.Y + S(2), knob, knob);
 
             int textX = trackW + S(12);
@@ -627,16 +682,19 @@ namespace BunnySwitch
         }
     }
 
-    /// <summary>Строка общего списка серверов: провайдер, узел, пинг, доступность.</summary>
+    /// <summary>Строка списка мест: провайдер, лучший узел, пинг, доступность.</summary>
     internal class ServerItem
     {
         public string Provider = "";
         public string Key = "";
-        public string Title = "";
-        public string ProviderTitle = "";
+        public string Place = "";
+        public string Short = "";
+        public string Name = "";
+        public string BestTitle = "";
         public int? Ping;
         public bool Alive = true;
         public bool Current;
+        public bool Auto;
 
         public string Tag
         {
@@ -644,11 +702,13 @@ namespace BunnySwitch
         }
     }
 
-    /// <summary>Строка списка серверов: индикатор, страна и чип «текущий».</summary>
+    /// <summary>Строка списка серверов: индикатор, место и пинг.</summary>
     internal class ServerRow : RadioButton
     {
         public float UiScale = 1f;
         public bool IsCurrent;
+        public string PingText = "";
+        public Color PingColor = Theme.Secondary;
         private bool hover;
 
         public ServerRow()
@@ -682,43 +742,46 @@ namespace BunnySwitch
             Rectangle row = new Rectangle(S(4), S(2), Math.Max(1, Width - S(8)), Math.Max(1, Height - S(4)));
             bool isCurrent = IsCurrent || Checked;
             Color rowColor = isCurrent ? Theme.RowSel : (hover ? Theme.RowHover : Theme.Card);
-            if (rowColor != Theme.Card)
+            using (GraphicsPath path = Theme.Round(row, S(10)))
+            using (SolidBrush fill = new SolidBrush(rowColor))
+            using (Pen pen = new Pen(Theme.Ink,
+                isCurrent ? Math.Max(1f, 2f * UiScale) : Math.Max(1f, 1.5f * UiScale)))
             {
-                using (GraphicsPath path = Theme.Round(row, S(8)))
-                using (SolidBrush fill = new SolidBrush(rowColor))
-                    g.FillPath(fill, path);
+                g.FillPath(fill, path);
+                g.DrawPath(pen, path);
             }
 
             int cx = S(20);
             int cy = Height / 2;
             int r = S(8);
-            using (Pen ring = new Pen(isCurrent ? Theme.Accent2 : Color.FromArgb(203, 214, 229), S(2)))
+            using (Pen ring = new Pen(Theme.Ink, Math.Max(1f, 1.5f * UiScale)))
                 g.DrawEllipse(ring, cx - r, cy - r, r * 2, r * 2);
             if (isCurrent)
-                using (SolidBrush dot = new SolidBrush(Theme.Accent2))
+                using (SolidBrush dot = new SolidBrush(Theme.Sea))
                     g.FillEllipse(dot, cx - S(4), cy - S(4), S(8), S(8));
 
-            int textX = S(42);
-            int chipW = isCurrent ? S(66) : 0;
-            Rectangle textRect = new Rectangle(textX, 0, Math.Max(S(20), Width - textX - chipW - S(16)), Height);
-            TextRenderer.DrawText(g, Text, Font, textRect, Theme.Text,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            int textX = S(26);
+            int textW = Math.Max(S(20), Width - S(64) - S(20) - textX);
+            Rectangle textRect = new Rectangle(textX, 0, textW, Height);
+            TextRenderer.DrawText(g, Text, Font, textRect, Theme.Ink,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter
+                | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine
+                | TextFormatFlags.NoPrefix);
 
-            if (isCurrent)
+            if (!string.IsNullOrEmpty(PingText))
             {
-                Rectangle chip = new Rectangle(Width - chipW - S(10), cy - S(9), chipW, S(18));
-                using (GraphicsPath path = Theme.Round(chip, S(6)))
-                using (SolidBrush fill = new SolidBrush(Theme.ChipBg))
-                    g.FillPath(fill, path);
-                TextRenderer.DrawText(g, "текущий", F(11), chip, Theme.Accent2,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                Rectangle pingRect = new Rectangle(Width - S(8) - S(64), 0,
+                    S(64), Height);
+                TextRenderer.DrawText(g, PingText, F(12.5f), pingRect, PingColor,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter
+                    | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             }
         }
 
         private Font F(float px)
         {
-            return new Font("Segoe UI", px * UiScale, FontStyle.Regular, GraphicsUnit.Pixel);
+            return new Font(Theme.FontFamily("nunito"), px * UiScale,
+                FontStyle.Regular, GraphicsUnit.Pixel);
         }
 
         private int S(int v)
@@ -780,11 +843,11 @@ namespace BunnySwitch
                 g.FillPath(fill, path);
 
             Rectangle capRect = new Rectangle(S(12), S(10), Math.Max(1, Width - S(20)), S(14));
-            TextRenderer.DrawText(g, Caption, F(10, FontStyle.Regular), capRect, Color.FromArgb(143, 163, 191),
+            TextRenderer.DrawText(g, Caption, F(10, FontStyle.Regular), capRect, Theme.Secondary,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
             Rectangle valRect = new Rectangle(S(12), S(26), Math.Max(1, Width - S(20)), S(24));
-            TextRenderer.DrawText(g, Value, F(17, FontStyle.Bold), valRect, Color.White,
+            TextRenderer.DrawText(g, Value, F(17, FontStyle.Bold), valRect, Theme.Ink,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
@@ -975,22 +1038,22 @@ namespace BunnySwitch
         private readonly ToggleSwitch chkStartup = new ToggleSwitch();
         private readonly ToggleSwitch chkBrowserCache = new ToggleSwitch();
         private readonly BunnyButton btnProxyBridge = new BunnyButton();
+        private readonly BunnyButton btnDiag = new BunnyButton();
         private readonly Label lblVersion = new Label();
 
         // --- Карточки -----------------------------------------------------
         private readonly BunnyCard grpServers = new BunnyCard();
         private readonly Label lblServersTitle = new Label();
-        private readonly ComboBox cmbProvider = new ComboBox();
         private readonly Panel pnlServers = new Panel();
         private readonly List<ServerRow> serverRadios = new List<ServerRow>();
         private readonly List<string> serverKeys = new List<string>();
-        private readonly Dictionary<string, string> providerTitles =
-            new Dictionary<string, string>();
         private string serverListSignature = "";
         private string shownServer = "";
+        private string currentPlaceName = "";
         private bool serversExpanded;
         private System.Collections.ArrayList lastServerList;
         private BunnyButton btnServersMore;
+        private Font serverFont;
 
         private readonly BunnyCard grpApps = new BunnyCard();
         private readonly Label lblAppsTitle = new Label();
@@ -1015,9 +1078,7 @@ namespace BunnySwitch
         private readonly BunnyButton btnMore = new BunnyButton();
         private readonly BunnyPill pillProxyMode = new BunnyPill();
 
-        private readonly List<string> providerKeys = new List<string>();
         private string currentProvider = "bunny";
-        private bool updatingProviders;
         private bool logOpen;
         private Color statusColor = Theme.Muted;
         private int lastMood = -1;
@@ -1136,7 +1197,7 @@ namespace BunnySwitch
             AutoSize = false;
             AutoScroll = false;
             BackColor = Theme.Bg;
-            Font = new Font("Segoe UI", 9f);
+            Font = new Font(Theme.FontFamily("nunito"), 9f);
             AutoScaleMode = AutoScaleMode.None;
             Icon = iconBlue;
             DoubleBuffered = true;
@@ -1155,7 +1216,7 @@ namespace BunnySwitch
 
             lblBrand.SetBounds(94, 24, 156, 22);
             lblBrand.Text = "Ну, ВПН, погоди!";
-            lblBrand.ForeColor = Color.White;
+            lblBrand.ForeColor = Theme.Ink;
             pnlSide.Controls.Add(lblBrand);
 
             lblBrandSub.SetBounds(94, 48, 156, 18);
@@ -1165,12 +1226,12 @@ namespace BunnySwitch
 
             lblSection.SetBounds(20, 106, 220, 16);
             lblSection.Text = "СОСТОЯНИЕ";
-            lblSection.ForeColor = Color.FromArgb(95, 117, 149);
+            lblSection.ForeColor = Theme.Secondary;
             pnlSide.Controls.Add(lblSection);
 
             lblStatus.SetBounds(36, 126, 208, 28);
             lblStatus.Text = "Запуск…";
-            lblStatus.ForeColor = Color.White;
+            lblStatus.ForeColor = Theme.Ink;
             lblStatus.AutoEllipsis = true;
             pnlSide.Controls.Add(lblStatus);
 
@@ -1179,18 +1240,18 @@ namespace BunnySwitch
             lblQuip.ForeColor = Theme.OnDarkDim;
             pnlSide.Controls.Add(lblQuip);
 
-            lblServer.SetBounds(20, 200, 220, 18);
+            lblServer.SetBounds(20, 196, 220, 44);
             lblServer.Text = "Сервер: —";
             lblServer.ForeColor = Theme.OnDark;
             lblServer.AutoEllipsis = true;
             pnlSide.Controls.Add(lblServer);
 
             tileLatency.Caption = "ЗАДЕРЖКА";
-            tileLatency.SetBounds(20, 226, 104, 60);
+            tileLatency.SetBounds(20, 244, 104, 52);
             pnlSide.Controls.Add(tileLatency);
 
             tileSession.Caption = "СЕССИЯ";
-            tileSession.SetBounds(132, 226, 104, 60);
+            tileSession.SetBounds(132, 244, 104, 52);
             pnlSide.Controls.Add(tileSession);
 
             chkAuto.Text = "Автопереключение";
@@ -1220,15 +1281,21 @@ namespace BunnySwitch
             btnProxyBridge.Text = "Открыть ProxyBridge";
             btnProxyBridge.Surface = Theme.Sidebar;
             btnProxyBridge.Fill = Theme.Sidebar;
-            btnProxyBridge.FillHover = Color.FromArgb(27, 43, 69);
-            btnProxyBridge.FillPress = Color.FromArgb(22, 35, 58);
+            btnProxyBridge.FillHover = Theme.RowSel;
+            btnProxyBridge.FillPress = Theme.Border;
             btnProxyBridge.LineColor = Theme.Sidebar;
             btnProxyBridge.TextColor = Theme.OnDark;
             btnProxyBridge.Click += OnOpenProxyBridge;
             pnlSide.Controls.Add(btnProxyBridge);
 
+            btnDiag.Text = "Проверить Telegram";
+            btnDiag.MakeAccent();
+            btnDiag.Surface = Theme.Sidebar;
+            btnDiag.Click += OnCheckTelegram;
+            pnlSide.Controls.Add(btnDiag);
+
             lblVersion.Text = "v4 · заяц на посту";
-            lblVersion.ForeColor = Color.FromArgb(90, 110, 140);
+            lblVersion.ForeColor = Theme.Secondary;
             pnlSide.Controls.Add(lblVersion);
 
             // ---- правая светлая область ---------------------------------
@@ -1276,13 +1343,6 @@ namespace BunnySwitch
             lblServersTitle.ForeColor = Theme.Text;
             lblServersTitle.BackColor = Theme.Card;
             grpServers.Controls.Add(lblServersTitle);
-
-            cmbProvider.DropDownStyle = ComboBoxStyle.DropDownList;
-            cmbProvider.FlatStyle = FlatStyle.Flat;
-            cmbProvider.BackColor = Theme.Card;
-            cmbProvider.SelectedIndexChanged += OnProviderSelected;
-            grpServers.Controls.Add(cmbProvider);
-            tips.SetToolTip(cmbProvider, "Провайдер: Bunny VPN, Browsec, Censor Tracker и другие — список берётся у моста.");
 
             pnlServers.BackColor = Theme.Card;
             pnlServers.AutoScroll = true;
@@ -1422,7 +1482,12 @@ namespace BunnySwitch
 
         private Font F(float pixels, FontStyle style)
         {
-            return new Font("Segoe UI", pixels * scale, style, GraphicsUnit.Pixel);
+            return new Font(Theme.FontFamily("nunito"), pixels * scale, style, GraphicsUnit.Pixel);
+        }
+
+        private Font FT(float pixels, FontStyle style)
+        {
+            return new Font(Theme.FontFamily("comfortaa"), pixels * scale, style, GraphicsUnit.Pixel);
         }
 
         // Пересчитывает шрифты, масштаб кастомной отрисовки и всю геометрию.
@@ -1446,25 +1511,25 @@ namespace BunnySwitch
         private void ApplyFonts()
         {
             Font = F(13, FontStyle.Regular);
-            lblBrand.Font = F(13, FontStyle.Bold);
+            lblBrand.Font = FT(13, FontStyle.Bold);
             lblBrandSub.Font = F(10.5f, FontStyle.Regular);
             lblSection.Font = F(10, FontStyle.Regular);
-            lblStatus.Font = F(20, FontStyle.Bold);
+            lblStatus.Font = FT(20, FontStyle.Bold);
             lblQuip.Font = F(10.5f, FontStyle.Regular);
             lblServer.Font = F(11.5f, FontStyle.Regular);
             lblVersion.Font = F(10, FontStyle.Regular);
-            lblServersTitle.Font = F(15, FontStyle.Bold);
-            lblAppsTitle.Font = F(15, FontStyle.Bold);
-            lblLogTitle.Font = F(15, FontStyle.Bold);
+            lblServersTitle.Font = FT(16, FontStyle.Bold);
+            lblAppsTitle.Font = FT(16, FontStyle.Bold);
+            lblLogTitle.Font = FT(16, FontStyle.Bold);
             lblHint.Font = F(11.5f, FontStyle.Regular);
             pillProxyMode.Font = F(11.5f, FontStyle.Regular);
-            cmbProvider.Font = F(12, FontStyle.Regular);
             tileLatency.Font = F(11, FontStyle.Regular);
             tileSession.Font = F(11, FontStyle.Regular);
             chkAuto.Font = F(12.5f, FontStyle.Regular);
             chkStartup.Font = F(12.5f, FontStyle.Regular);
             chkBrowserCache.Font = F(12.5f, FontStyle.Regular);
             btnProxyBridge.Font = F(12, FontStyle.Regular);
+            btnDiag.Font = F(12, FontStyle.Bold);
             btnReconnect.Font = F(13, FontStyle.Regular);
             btnAutoSwitch.Font = F(12, FontStyle.Regular);
             btnMore.Font = F(15, FontStyle.Regular);
@@ -1495,6 +1560,7 @@ namespace BunnySwitch
             btnMore.UiScale = ui;
             pillProxyMode.UiScale = ui;
             btnProxyBridge.UiScale = ui;
+            btnDiag.UiScale = ui;
             btnLogToggle.UiScale = ui;
             btnLogCopy.UiScale = ui;
             btnLogOpen.UiScale = ui;
@@ -1502,7 +1568,10 @@ namespace BunnySwitch
             chkStartup.UiScale = ui;
             chkBrowserCache.UiScale = ui;
             foreach (ServerRow row in serverRadios)
+            {
                 row.UiScale = ui;
+                row.Font = serverFont ?? F(13f, FontStyle.Regular);
+            }
             if (btnServersMore != null)
             {
                 btnServersMore.UiScale = ui;
@@ -1531,12 +1600,13 @@ namespace BunnySwitch
             lblSection.SetBounds(S(20), S(106), S(220), S(16));
             lblStatus.SetBounds(S(36), S(126), S(208), S(28));
             lblQuip.SetBounds(S(20), S(160), S(220), S(34));
-            lblServer.SetBounds(S(20), S(200), S(220), S(18));
-            tileLatency.SetBounds(S(20), S(226), S(104), S(60));
-            tileSession.SetBounds(S(132), S(226), S(104), S(60));
+            lblServer.SetBounds(S(20), S(196), S(220), S(44));
+            tileLatency.SetBounds(S(20), S(244), S(104), S(52));
+            tileSession.SetBounds(S(132), S(244), S(104), S(52));
             chkAuto.SetBounds(S(20), S(298), S(220), S(40));
             chkStartup.SetBounds(S(20), S(340), S(220), S(40));
             chkBrowserCache.SetBounds(S(20), S(382), S(220), S(54));
+            btnDiag.SetBounds(S(20), h - S(112), S(220), S(28));
             btnProxyBridge.SetBounds(S(20), h - S(76), S(220), S(24));
             lblVersion.SetBounds(S(20), h - S(38), S(220), S(16));
             pnlSide.Invalidate();
@@ -1549,6 +1619,7 @@ namespace BunnySwitch
             int pad = S(24);
             int left = pad;
             int width = pnlMain.ClientSize.Width - pad * 2;
+            int gap = S(16);
             int barH = S(64);
             int barTop = pnlMain.ClientSize.Height - S(12) - barH;
             pnlBar.SetBounds(left, barTop, width, barH);
@@ -1559,11 +1630,12 @@ namespace BunnySwitch
             int logTop = barTop - S(16) - logH;
             grpLog.SetBounds(left, logTop, width, logH);
 
-            int serversH = S(196);
-            grpServers.SetBounds(left, S(20), width, serversH);
-            int appsTop = S(20) + serversH + S(16);
-            int appsH = Math.Max(S(160), logTop - S(16) - appsTop);
-            grpApps.SetBounds(left, appsTop, width, appsH);
+            int colTop = S(20);
+            int colsH = Math.Max(S(240), logTop - S(16) - colTop);
+            int serversW = Math.Max(S(240), (width - gap) / 2);
+            int appsW = Math.Max(S(240), width - gap - serversW);
+            grpServers.SetBounds(left, colTop, serversW, colsH);
+            grpApps.SetBounds(left + serversW + gap, colTop, appsW, colsH);
 
             LayoutServersCard();
             LayoutAppsCard();
@@ -1574,69 +1646,157 @@ namespace BunnySwitch
         private void LayoutServersCard()
         {
             int w = grpServers.ClientSize.Width;
-            lblServersTitle.SetBounds(S(20), S(14), S(200), S(26));
-            int comboW = Math.Min(S(220), Math.Max(S(120), w / 2));
-            cmbProvider.SetBounds(w - S(20) - comboW, S(14), comboW, S(30));
-            pnlServers.SetBounds(S(20), S(54),
-                Math.Max(S(60), w - S(40)),
-                Math.Max(S(40), grpServers.ClientSize.Height - S(62)));
-            int rowW = Math.Max(S(60), pnlServers.ClientSize.Width - S(2));
+            int h = grpServers.ClientSize.Height;
+            lblServersTitle.SetBounds(S(20), S(12), Math.Max(S(100), w - S(40)), S(26));
+            pnlServers.SetBounds(S(16), S(46),
+                Math.Max(S(60), w - S(32)),
+                Math.Max(S(40), h - S(58)));
+            int rowW = Math.Max(S(60), pnlServers.ClientSize.Width
+                - SystemInformation.VerticalScrollBarWidth - S(6));
+            FitServerFont(rowW);
             for (int i = 0; i < serverRadios.Count; i++)
                 serverRadios[i].SetBounds(0, S(2) + i * S(44), rowW, S(44));
             if (btnServersMore != null && !btnServersMore.IsDisposed)
                 btnServersMore.SetBounds(S(12), S(6) + serverRadios.Count * S(44),
                     Math.Max(S(60), rowW - S(24)), S(36));
+            NoHorizontalScroll();
+        }
+
+        private int serverFontWidth = -1;
+        private float serverFontSize = -1f;
+
+        private void FitServerFont(int rowW)
+        {
+            int available = Math.Max(S(20), rowW - S(26) - S(64) - S(20));
+            List<string> labels = new List<string>();
+            labels.Add(ServerRowText(new ServerItem { Auto = true }));
+            foreach (ServerItem place in ParsePlaceItems(lastServerList))
+                labels.Add(ServerRowText(place));
+
+            float[] candidates = { 13f, 12.5f, 12f, 11.5f, 11f };
+            float chosen = 11f;
+            Font best = null;
+            foreach (float size in candidates)
+            {
+                Font candidate = F(size, FontStyle.Regular);
+                bool fits = true;
+                foreach (string label in labels)
+                {
+                    if (TextRenderer.MeasureText(label, candidate).Width > available)
+                    {
+                        fits = false;
+                        break;
+                    }
+                }
+                if (fits)
+                {
+                    chosen = size;
+                    best = candidate;
+                    break;
+                }
+                candidate.Dispose();
+            }
+            if (best == null)
+                best = F(chosen, FontStyle.Regular);
+
+            bool log = serverFontWidth != available || serverFontSize != chosen || serverFont == null;
+            if (serverFont != null)
+                serverFont.Dispose();
+            serverFont = best;
+            serverFontWidth = available;
+            serverFontSize = chosen;
+            foreach (ServerRow row in serverRadios)
+            {
+                row.Font = serverFont;
+                row.Invalidate();
+            }
+
+            if (log)
+            {
+                List<string> lines = new List<string>();
+                lines.Add("[serverFont] size=" + chosen.ToString()
+                    + " available=" + available + "px row=" + rowW + "px");
+                foreach (string label in labels)
+                    lines.Add("[serverFont]   " + label + " = "
+                        + TextRenderer.MeasureText(label, serverFont).Width + "px");
+                foreach (string line in lines)
+                    Console.WriteLine(line);
+                try
+                {
+                    Directory.CreateDirectory(logsDir);
+                    File.AppendAllText(Path.Combine(logsDir, "serverfont.log"),
+                        string.Join("\r\n", lines.ToArray()) + "\r\n",
+                        new UTF8Encoding(false));
+                }
+                catch { }
+            }
+        }
+
+        private void NoHorizontalScroll()
+        {
+            pnlServers.HorizontalScroll.Visible = false;
+            pnlServers.HorizontalScroll.Maximum = 0;
+            pnlServers.AutoScrollMinSize = new Size(0, pnlServers.AutoScrollMinSize.Height);
         }
 
         private void LayoutAppsCard()
         {
             int w = grpApps.ClientSize.Width;
             int h = grpApps.ClientSize.Height;
-            bool narrow = w < S(700);
-            lblAppsTitle.Text = narrow ? "Приложения" : "Приложения через прокси";
-            btnAdd.Text = narrow ? "Добавить…" : "Добавить программу…";
-
-            int btnH = S(32);
-            int y = S(14);
+            bool narrow = w < S(560);
             int gap = S(6);
-            // Сначала резервируем место под заголовок карточки — он не должен
-            // обрезаться даже в узком окне.
-            int titleW = TextRenderer.MeasureText(lblAppsTitle.Text, lblAppsTitle.Font).Width + S(10);
-            int right = w - S(20);
-            int spaceForButtons = right - (S(20) + titleW + S(12));
-            int launchW = S(90);
-            int applyW = S(98);
-            int removeW = S(76);
-            int addW = narrow ? S(112) : S(158);
-            int need = addW + removeW + applyW + launchW + gap * 3;
-            if (spaceForButtons > 0 && need > spaceForButtons)
-            {
-                double k = Math.Max(0.55, (double)spaceForButtons / need);
-                addW = Math.Max(S(72), (int)Math.Round(addW * k));
-                removeW = Math.Max(S(64), (int)Math.Round(removeW * k));
-                applyW = Math.Max(S(76), (int)Math.Round(applyW * k));
-                launchW = Math.Max(S(70), (int)Math.Round(launchW * k));
-                btnAdd.Text = "Добавить";
-            }
-            btnLaunch.SetBounds(right - launchW, y, launchW, btnH);
-            right -= launchW + gap;
-            btnApply.SetBounds(right - applyW, y, applyW, btnH);
-            right -= applyW + gap;
-            btnRemove.SetBounds(right - removeW, y, removeW, btnH);
-            right -= removeW + gap;
-            btnAdd.SetBounds(right - addW, y, addW, btnH);
+            int btnH = S(30);
+            int listTop;
 
-            lblAppsTitle.SetBounds(S(20), S(14), Math.Max(S(60), btnAdd.Left - S(32)), S(26));
-            int listTop = S(60);
-            int hintH = S(34);
-            // Показываем только целые строки: половинка строки снизу
-            // выглядит как обрезанный элемент.
-            int itemH = Math.Max(S(26), S(40));
-            int avail = Math.Max(itemH, h - listTop - hintH - S(8));
+            if (narrow)
+            {
+                lblAppsTitle.Text = "Приложения";
+                btnAdd.Text = "Добавить…";
+                btnRemove.Text = "Удалить";
+                btnApply.Text = "Применить";
+                btnLaunch.Text = "Запустить";
+                lblAppsTitle.SetBounds(S(20), S(10), Math.Max(S(60), w - S(40)), S(24));
+                int half = Math.Max(S(80), (w - S(40) - gap) / 2);
+                int x = S(20);
+                int y = S(42);
+                btnAdd.SetBounds(x, y, half, btnH);
+                btnRemove.SetBounds(x + half + gap, y, half, btnH);
+                btnApply.SetBounds(x, y + btnH + gap, half, btnH);
+                btnLaunch.SetBounds(x + half + gap, y + btnH + gap, half, btnH);
+                listTop = y + (btnH + gap) * 2 + S(2);
+            }
+            else
+            {
+                lblAppsTitle.Text = "Приложения через прокси";
+                btnAdd.Text = "Добавить программу…";
+                btnRemove.Text = "Удалить";
+                btnApply.Text = "Применить";
+                btnLaunch.Text = "Запустить";
+                int right = w - S(20);
+                int launchW = S(90);
+                int applyW = S(98);
+                int removeW = S(76);
+                int addW = S(158);
+                btnLaunch.SetBounds(right - launchW, S(14), launchW, btnH);
+                right -= launchW + gap;
+                btnApply.SetBounds(right - applyW, S(14), applyW, btnH);
+                right -= applyW + gap;
+                btnRemove.SetBounds(right - removeW, S(14), removeW, btnH);
+                right -= removeW + gap;
+                btnAdd.SetBounds(right - addW, S(14), addW, btnH);
+                lblAppsTitle.SetBounds(S(20), S(14),
+                    Math.Max(S(60), btnAdd.Left - S(32)), S(26));
+                listTop = S(56);
+            }
+
+            int hintH = S(30);
+            int itemH = S(36);
+            int avail = Math.Max(itemH, h - listTop - hintH - S(12));
             int rows = Math.Max(1, avail / itemH);
             lstApps.SetBounds(S(20), listTop, Math.Max(S(80), w - S(40)), rows * itemH);
             lstApps.ItemHeight = itemH;
-            lblHint.SetBounds(S(20), h - hintH - S(8), Math.Max(S(80), w - S(40)), hintH);
+            lblHint.SetBounds(S(20), h - hintH - S(8),
+                Math.Max(S(80), w - S(40)), hintH);
         }
 
         private void LayoutLogCard(bool showLog)
@@ -1691,7 +1851,7 @@ namespace BunnySwitch
                 g.FillEllipse(dot, S(20), S(136), S(9), S(9));
             using (Pen line = new Pen(Color.FromArgb(36, 51, 78)))
             {
-                int y = btnProxyBridge.Top - S(12);
+                int y = btnDiag.Top - S(12);
                 g.DrawLine(line, S(20), y, pnlSide.ClientSize.Width - S(20), y);
             }
             // Заячьи следы в углу: тут явно кто-то пробегал.
@@ -2807,6 +2967,13 @@ namespace BunnySwitch
             return serializer.Deserialize<Dictionary<string, object>>(json);
         }
 
+        private Dictionary<string, object> BridgePlaces()
+        {
+            string json = HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-places", 15000);
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            return serializer.Deserialize<Dictionary<string, object>>(json);
+        }
+
         private bool statusBusy;
 
         private void UpdateStatus()
@@ -2819,12 +2986,15 @@ namespace BunnySwitch
                 try
                 {
                     Dictionary<string, object> data = BridgeStatus();
+                    Dictionary<string, object> places = null;
+                    try { places = BridgePlaces(); }
+                    catch { }
                     // Мост жив: сбрасываем счётчики восстановления.
                     bridgeFailCount = 0;
                     bridgeHealAttempts = 0;
                     bridgeNeedsManual = false;
                     ProxyWatchdog();
-                    Ui(delegate { ApplyStatus(data); });
+                    Ui(delegate { ApplyStatus(data, places); });
                 }
                 catch (Exception e)
                 {
@@ -2850,6 +3020,75 @@ namespace BunnySwitch
                 finally
                 {
                     statusBusy = false;
+                }
+            });
+        }
+
+        private void OnCheckTelegram(object sender, EventArgs e)
+        {
+            if (exiting)
+                return;
+            btnDiag.Enabled = false;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string json = HttpGet("http://127.0.0.1:" + port
+                        + "/bunny-bridge-diag", 40000);
+                    Dictionary<string, object> data = new JavaScriptSerializer()
+                        .Deserialize<Dictionary<string, object>>(json);
+                    Dictionary<string, object> checks = data.ContainsKey("checks")
+                        ? data["checks"] as Dictionary<string, object> : null;
+                    List<string> parts = new List<string>();
+                    bool allOk = checks != null;
+                    if (checks != null)
+                    {
+                        foreach (KeyValuePair<string, object> pair in checks)
+                        {
+                            Dictionary<string, object> item = pair.Value as Dictionary<string, object>;
+                            if (item == null)
+                                continue;
+                            bool ok = item.ContainsKey("ok") && Convert.ToBoolean(item["ok"]);
+                            string code = item.ContainsKey("code") && item["code"] != null
+                                ? Convert.ToString(item["code"]) : "—";
+                            string ms = item.ContainsKey("ms") && item["ms"] != null
+                                ? Convert.ToString(item["ms"]) + " мс" : "—";
+                            string error = item.ContainsKey("error")
+                                ? Convert.ToString(item["error"]) : "";
+                            string url = pair.Key.Replace("https://", "");
+                            Log("Telegram " + url + ": " + (ok ? "ok" : "fail")
+                                + " code=" + code + " ms=" + ms
+                                + (string.IsNullOrEmpty(error) ? "" : " error=" + error));
+                            parts.Add(url + " " + (ok ? "OK" : "FAIL") + "/" + ms);
+                            if (!ok)
+                                allOk = false;
+                        }
+                    }
+                    string exitIp = data.ContainsKey("exit_ip")
+                        ? Convert.ToString(data["exit_ip"]) : "";
+                    string current = data.ContainsKey("current")
+                        ? Convert.ToString(data["current"]) : "";
+                    Log("Telegram: выход " + (string.IsNullOrEmpty(exitIp) ? "не получен" : exitIp)
+                        + ", узел " + current);
+                    Ui(delegate
+                    {
+                        SetStatus("Telegram: " + (allOk ? "доступен" : "проблема"),
+                            allOk ? Theme.Ok : Theme.Bad,
+                            string.Join(", ", parts.ToArray())
+                            + (string.IsNullOrEmpty(exitIp) ? "" : "\nExit IP: " + exitIp));
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Log("Проверка Telegram не удалась: " + ex.Message);
+                    Ui(delegate
+                    {
+                        SetStatus("Telegram: нет ответа", Theme.Bad, ex.Message);
+                    });
+                }
+                finally
+                {
+                    Ui(delegate { btnDiag.Enabled = true; });
                 }
             });
         }
@@ -2978,7 +3217,8 @@ namespace BunnySwitch
             }
         }
 
-        private void ApplyStatus(Dictionary<string, object> data)
+        private void ApplyStatus(Dictionary<string, object> data,
+            Dictionary<string, object> places)
         {
             currentServer = Convert.ToString(data["server"]);
             autoSwitch = Convert.ToBoolean(data["autoswitch"]);
@@ -3000,11 +3240,38 @@ namespace BunnySwitch
             else
                 SetStatus("Подключено", Theme.Ok, "Мост отвечает, трафик идёт.");
 
-            lblServer.Text = "Сервер: " + (string.IsNullOrEmpty(serverTitle) ? "—" : serverTitle);
-            tips.SetToolTip(lblServer, "Сервер: " + serverTitle
-                + (string.IsNullOrEmpty(host) ? "" : "\nАдрес: " + host + ":" + portText));
+            string[] placeParts = currentPlaceName.Split(
+                new[] { " · " }, StringSplitOptions.RemoveEmptyEntries);
+            string placeOnly = placeParts.Length > 0 ? placeParts[0].Trim() : "—";
+            string shortOnly = placeParts.Length > 1 ? placeParts[1].Trim() : "";
+            string nodeText = string.IsNullOrEmpty(serverTitle)
+                ? currentServer : serverTitle;
+            string[] nodeParts = nodeText.Split(
+                new[] { " · " }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> kept = new List<string>();
+            foreach (string part in nodeParts)
+            {
+                string trimmed = part.Trim();
+                if (string.Equals(trimmed, placeOnly, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(trimmed, shortOnly, StringComparison.OrdinalIgnoreCase)
+                    || trimmed == "—")
+                    continue;
+                kept.Add(trimmed);
+            }
+            nodeText = kept.Count > 0 ? string.Join(" · ", kept.ToArray()) : currentServer;
+            if (nodeText == "—")
+                nodeText = "";
+            string address = string.IsNullOrEmpty(host) ? "—" : host + ":" + portText;
+            string pingText = latencyRaw == null ? "—" : Convert.ToInt32(latencyRaw) + " мс";
+            string head = "Сервер: " + placeOnly
+                + (string.IsNullOrEmpty(shortOnly) ? "" : " · " + shortOnly)
+                + (string.IsNullOrEmpty(nodeText) ? "" : " · " + nodeText);
+            lblServer.Text = head + "\n" + address + " · " + pingText;
+            tips.SetToolTip(lblServer, head
+                + "\nАдрес: " + address + "\nПинг: " + pingText
+                + "\nУзел: " + providerKey + ":" + currentServer);
 
-            tileLatency.Value = latencyRaw == null ? "—" : Convert.ToInt32(latencyRaw) + " мс";
+            tileLatency.Value = pingText;
             tips.SetToolTip(tileLatency, "Задержка ответа моста (последний опрос).");
 
             int seconds = expiresRaw == null ? 0 : Convert.ToInt32(expiresRaw);
@@ -3017,8 +3284,10 @@ namespace BunnySwitch
             try
             {
                 chkAuto.Checked = autoSwitch;
-                ApplyServers(data.ContainsKey("servers")
-                    ? data["servers"] as System.Collections.ArrayList : null);
+                if (places != null && places.ContainsKey("places"))
+                    ApplyServers(places["places"] as System.Collections.ArrayList);
+                else if (lastServerList != null)
+                    ApplyServers(lastServerList);
             }
             finally
             {
@@ -3044,7 +3313,7 @@ namespace BunnySwitch
             UpdateProxyMode();
             UpdateLaunchState();
             lstApps.Invalidate();
-            btnAutoSwitch.Fill = autoSwitch ? Color.FromArgb(46, 65, 99) : Color.FromArgb(34, 49, 78);
+            btnAutoSwitch.Fill = autoSwitch ? Theme.RowSel : Theme.Tile;
             btnAutoSwitch.Invalidate();
             shownErrors = 0;
         }
@@ -3299,7 +3568,7 @@ namespace BunnySwitch
 
         // Список серверов — один общий: /bunny-bridge-status отдаёт узлы всех
         // включённых провайдеров с пингом, лучшие первыми.
-        private List<ServerItem> ParseServerItems(System.Collections.ArrayList list)
+        private List<ServerItem> ParsePlaceItems(System.Collections.ArrayList list)
         {
             List<ServerItem> items = new List<ServerItem>();
             if (list == null)
@@ -3307,76 +3576,102 @@ namespace BunnySwitch
             foreach (object item in list)
             {
                 Dictionary<string, object> entry = item as Dictionary<string, object>;
-                if (entry == null || !entry.ContainsKey("key") || !entry.ContainsKey("provider"))
+                if (entry == null || !entry.ContainsKey("provider"))
                     continue;
-                ServerItem server = new ServerItem();
-                server.Provider = Convert.ToString(entry["provider"]);
-                server.Key = Convert.ToString(entry["key"]);
-                server.Title = entry.ContainsKey("title") ? Convert.ToString(entry["title"])
-                    : server.Key;
-                if (string.IsNullOrEmpty(server.Provider) || string.IsNullOrEmpty(server.Key))
+                ServerItem place = new ServerItem();
+                place.Provider = Convert.ToString(entry["provider"]);
+                place.Key = entry.ContainsKey("best_key") ? Convert.ToString(entry["best_key"]) : "";
+                place.Place = entry.ContainsKey("place") ? Convert.ToString(entry["place"]) : "";
+                place.Short = entry.ContainsKey("short") ? Convert.ToString(entry["short"]) : "";
+                place.Name = entry.ContainsKey("name") ? Convert.ToString(entry["name"])
+                    : place.Place + " · " + place.Short;
+                place.BestTitle = entry.ContainsKey("best_title")
+                    ? Convert.ToString(entry["best_title"]) : place.Key;
+                if (string.IsNullOrEmpty(place.Provider) || string.IsNullOrEmpty(place.Key))
                     continue;
-                server.ProviderTitle = ProviderTitle(server.Provider);
                 object pingRaw = entry.ContainsKey("ping_ms") ? entry["ping_ms"] : null;
                 if (pingRaw != null)
                 {
-                    try { server.Ping = Convert.ToInt32(pingRaw); }
-                    catch { server.Ping = null; }
+                    try { place.Ping = Convert.ToInt32(pingRaw); }
+                    catch { place.Ping = null; }
                 }
-                server.Alive = !entry.ContainsKey("alive") || Convert.ToBoolean(entry["alive"]);
-                server.Current = entry.ContainsKey("current") && Convert.ToBoolean(entry["current"]);
-                items.Add(server);
+                place.Alive = !entry.ContainsKey("alive") || Convert.ToBoolean(entry["alive"]);
+                place.Current = entry.ContainsKey("current") && Convert.ToBoolean(entry["current"]);
+                items.Add(place);
             }
             return items;
         }
 
-        private string ProviderTitle(string key)
+        private string ServerRowText(ServerItem place)
         {
-            string title;
-            if (providerTitles.TryGetValue(key, out title) && !string.IsNullOrEmpty(title))
-                return title;
-            return key;
+            if (place.Auto)
+                return "Авто · лучший";
+            return place.Place + " · " + place.Short;
         }
 
-        private string ServerRowText(ServerItem server)
+        private string ServerRowTip(ServerItem place)
         {
-            string ping = server.Ping.HasValue ? server.Ping.Value + " мс" : "—";
-            return server.ProviderTitle + " · " + server.Title + " · " + ping;
+            return place.Name + "\nУзел: " + place.BestTitle;
+        }
+
+        private string PlacePingText(ServerItem place)
+        {
+            return place.Ping.HasValue ? place.Ping.Value + " мс" : "—";
+        }
+
+        private Color PlacePingColor(ServerItem place)
+        {
+            return place.Alive && place.Ping.HasValue
+                ? Theme.Live : Theme.Secondary;
         }
 
         private void ApplyServers(System.Collections.ArrayList list)
         {
             lastServerList = list;
-            List<ServerItem> all = ParseServerItems(list);
+            List<ServerItem> all = ParsePlaceItems(list);
+            currentPlaceName = "";
+            foreach (ServerItem place in all)
+                if (place.Current)
+                    currentPlaceName = place.Name;
+
             List<ServerItem> shown = new List<ServerItem>();
-            if (serversExpanded)
+            if (all.Count > 0)
             {
-                shown.AddRange(all);
-            }
-            else
-            {
-                // Свёрнутый вид: 5 самых быстрых живых + текущий, если он
-                // не попал в пятёрку. Мёртвые узлы здесь не показываем.
-                ServerItem current = null;
-                int aliveCount = 0;
-                foreach (ServerItem server in all)
+                ServerItem best = null;
+                foreach (ServerItem place in all)
+                    if (place.Alive) { best = place; break; }
+                if (best == null)
+                    best = all[0];
+                best.Auto = true;
+                shown.Add(best);
+                if (serversExpanded)
                 {
-                    if (server.Current)
-                        current = server;
-                    if (!server.Alive)
-                        continue;
-                    aliveCount++;
-                    if (aliveCount <= 5)
-                        shown.Add(server);
+                    foreach (ServerItem place in all)
+                        if (!place.Auto)
+                            shown.Add(place);
                 }
-                if (current != null && current.Alive && !shown.Contains(current))
-                    shown.Add(current);
+                else
+                {
+                    int top = 0;
+                    foreach (ServerItem place in all)
+                    {
+                        if (place.Auto || top >= 3)
+                            continue;
+                        shown.Add(place);
+                        top++;
+                    }
+                    ServerItem current = null;
+                    foreach (ServerItem place in all)
+                        if (place.Current) { current = place; break; }
+                    if (current != null && !shown.Contains(current))
+                        shown.Add(current);
+                }
             }
 
-            bool showToggle = all.Count > 5;
+            bool showToggle = all.Count > 4;
             List<string> tags = new List<string>();
-            foreach (ServerItem server in shown)
-                tags.Add(server.Tag);
+            foreach (ServerItem place in shown)
+                tags.Add(place.Tag);
             string signature = (serversExpanded ? "E" : "C") + "|" + all.Count + "|"
                 + string.Join("|", tags.ToArray());
             if (signature != serverListSignature)
@@ -3386,15 +3681,15 @@ namespace BunnySwitch
             }
 
             serverKeys.Clear();
-            foreach (ServerItem server in all)
-                serverKeys.Add(server.Tag);
+            foreach (ServerItem place in all)
+                serverKeys.Add(place.Tag);
 
             ServerItem shownCurrent = null;
-            foreach (ServerItem server in shown)
+            foreach (ServerItem place in shown)
             {
-                if (server.Current)
+                if (place.Current)
                 {
-                    shownCurrent = server;
+                    shownCurrent = place;
                     break;
                 }
             }
@@ -3410,9 +3705,16 @@ namespace BunnySwitch
                     serverRadios[i].IsCurrent = current;
                 if (serverRadios[i].Checked != current)
                     serverRadios[i].Checked = current;
+                tips.SetToolTip(serverRadios[i], ServerRowTip(shown[i]));
+                string ping = PlacePingText(shown[i]);
+                if (serverRadios[i].PingText != ping)
+                    serverRadios[i].PingText = ping;
+                serverRadios[i].PingColor = PlacePingColor(shown[i]);
+                serverRadios[i].Invalidate();
                 if (current && scrollToCurrent)
                     pnlServers.ScrollControlIntoView(serverRadios[i]);
             }
+            LayoutServersCard();
         }
 
         private void RebuildServerRadios(List<ServerItem> items, bool showToggle, int total)
@@ -3432,9 +3734,13 @@ namespace BunnySwitch
                 {
                     ServerRow row = new ServerRow();
                     row.UiScale = scale;
+                    row.Font = serverFont ?? F(13f, FontStyle.Regular);
                     row.SetBounds(0, S(2 + i * 44), S(556), S(44));
                     row.Text = ServerRowText(items[i]);
                     row.Tag = items[i].Tag;
+                    tips.SetToolTip(row, ServerRowTip(items[i]));
+                    row.PingText = PlacePingText(items[i]);
+                    row.PingColor = PlacePingColor(items[i]);
                     row.CheckedChanged += OnServerChecked;
                     row.Click += OnServerClick;
                     pnlServers.Controls.Add(row);
@@ -3445,7 +3751,7 @@ namespace BunnySwitch
                     BunnyButton more = new BunnyButton();
                     more.UiScale = scale;
                     more.Font = F(12, FontStyle.Regular);
-                    more.Text = serversExpanded ? "Свернуть" : "Показать все (" + total + ")";
+                    more.Text = serversExpanded ? "Свернуть" : "Показать все места (" + total + ")";
                     more.SetBounds(S(12), S(6 + items.Count * 44),
                         Math.Max(S(60), pnlServers.ClientSize.Width - S(24)), S(36));
                     more.Click += delegate
@@ -3473,6 +3779,8 @@ namespace BunnySwitch
             finally
             {
                 pnlServers.ResumeLayout();
+                LayoutServersCard();
+                NoHorizontalScroll();
             }
         }
 
@@ -3499,68 +3807,8 @@ namespace BunnySwitch
 
         private void ApplyProviders(Dictionary<string, object> data)
         {
-            string active = data.ContainsKey("provider") ? Convert.ToString(data["provider"]) : "";
-            System.Collections.ArrayList list = data.ContainsKey("providers")
-                ? data["providers"] as System.Collections.ArrayList : null;
-            updatingProviders = true;
-            try
-            {
-                providerTitles.Clear();
-                int i = 0;
-                if (list != null)
-                {
-                    foreach (object item in list)
-                    {
-                        Dictionary<string, object> p = item as Dictionary<string, object>;
-                        if (p == null || !p.ContainsKey("key"))
-                            continue;
-                        string key = Convert.ToString(p["key"]);
-                        string title = p.ContainsKey("title") ? Convert.ToString(p["title"]) : key;
-                        providerTitles[key] = title;
-                        bool enabled = !p.ContainsKey("enabled") || Convert.ToBoolean(p["enabled"]);
-                        string text = title + (enabled ? "" : " (выкл)");
-                        if (i < providerKeys.Count && providerKeys[i] == key)
-                        {
-                            if (Convert.ToString(cmbProvider.Items[i]) != text)
-                                cmbProvider.Items[i] = text;
-                        }
-                        else
-                        {
-                            providerKeys.Insert(i, key);
-                            cmbProvider.Items.Insert(i, text);
-                        }
-                        i++;
-                    }
-                }
-                while (providerKeys.Count > i)
-                {
-                    providerKeys.RemoveAt(i);
-                    cmbProvider.Items.RemoveAt(i);
-                }
-                int index = providerKeys.IndexOf(active);
-                if (index >= 0 && cmbProvider.SelectedIndex != index)
-                    cmbProvider.SelectedIndex = index;
-                currentProvider = active;
-                if (lblServersTitle.Text != "Серверы")
-                    lblServersTitle.Text = "Серверы";
-            }
-            finally
-            {
-                updatingProviders = false;
-            }
-        }
-
-        private void OnProviderSelected(object sender, EventArgs e)
-        {
-            if (updatingProviders)
-                return;
-            int index = cmbProvider.SelectedIndex;
-            if (index < 0 || index >= providerKeys.Count)
-                return;
-            string key = providerKeys[index];
-            if (key == currentProvider)
-                return;
-            SwitchTo(key);
+            currentProvider = data.ContainsKey("provider")
+                ? Convert.ToString(data["provider"]) : "";
         }
 
         private void OnAutoChanged(object sender, EventArgs e)

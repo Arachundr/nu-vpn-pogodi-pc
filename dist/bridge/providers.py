@@ -15,6 +15,7 @@
 """
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -67,6 +68,19 @@ DEFAULT_PROVIDERS = {
         # Без этого мост долбит их впустую и забивает лог.
         "allow_ports": [443],
         "limits": "Общий бесплатный пул, релеи в РФ, выход ЕС, ~700 мс дозвон",
+    },
+    "rusvpn": {
+        "type": "rusvpn",
+        "title": "RusVPN",
+        "enabled": True,
+        "url": "https://api.chetvinternprdo.space/api/free/b8305112fba/config",
+        "timeout": 8,
+        "cache_ttl": 600,
+    },
+    "anonvpn": {
+        "type": "anonvpn",
+        "title": "AnonVPN",
+        "enabled": True,
     },
 }
 DEFAULT_FAILOVER = ["unified", "bunny", "dp", "browsec", "censor"]
@@ -912,6 +926,856 @@ class CensorProvider(Provider):
         return None
 
 
+# ---------------------------------------------------------------- rusvpn
+
+RUSVPN_URL = "https://api.chetvinternprdo.space/api/free/b8305112fba/config"
+RUSVPN_TIMEOUT = 8
+RUSVPN_CACHE_TTL = 600
+
+
+class RusVpnProvider(Provider):
+    """RusVPN: публичный список узлов, прокси без авторизации.
+
+    Ответ API — объект {ok, servers: [{id, country, city, countryCode,
+    domain, port, scheme}], ...}. Каждый сервер превращается в узел
+    host=domain, port (443 по умолчанию), scheme (https по умолчанию).
+
+    Список кэшируется в памяти на cache_ttl секунд, иначе сборщик дёргал бы
+    API на каждый узел.
+    """
+
+    type = "rusvpn"
+    scheme = "https"
+    auth = "none"
+    source = "remote_json"
+    rotate = "per_session"
+
+    def __init__(self, name, config, install_id=None, log=None):
+        super().__init__(name, config, install_id, log)
+        cfg = self.config
+        self.url = str(cfg.get("url") or RUSVPN_URL)
+        try:
+            self.timeout = float(cfg.get("timeout") or RUSVPN_TIMEOUT)
+        except (TypeError, ValueError):
+            self.timeout = RUSVPN_TIMEOUT
+        try:
+            self.cache_ttl = int(cfg.get("cache_ttl") or RUSVPN_CACHE_TTL)
+        except (TypeError, ValueError):
+            self.cache_ttl = RUSVPN_CACHE_TTL
+        if self.cache_ttl <= 0:
+            self.cache_ttl = RUSVPN_CACHE_TTL
+        self._log = log or (lambda message: None)
+        self._lock = threading.Lock()
+        self._load_lock = threading.Lock()   # single-flight для списка узлов
+        self._nodes = {}                     # id -> {host, port, scheme}
+        self._titles = {}                    # id -> 'Город · страна'
+        self._nodes_ts = 0.0
+
+    # -- список узлов
+    def servers(self):
+        """Пары (id, 'Город · страна'). Список грузится один раз и живёт cache_ttl."""
+        nodes, titles = self._ensure_nodes()
+        return [(key, titles.get(key) or key) for key in nodes]
+
+    def _ensure_nodes(self):
+        now = time.time()
+        with self._lock:
+            if self._nodes and now - self._nodes_ts < self.cache_ttl:
+                return dict(self._nodes), dict(self._titles)
+        # network
+        with self._load_lock:
+            now = time.time()
+            with self._lock:
+                if self._nodes and now - self._nodes_ts < self.cache_ttl:
+                    return dict(self._nodes), dict(self._titles)
+
+            request = urllib.request.Request(self.url, headers={
+                "User-Agent": JSON_UA,
+                "Accept": "application/json",
+            })
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout,
+                                            context=_SSL) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "replace"))
+            except urllib.error.HTTPError as e:
+                raise ProviderError(f"rusvpn: сервер ответил ошибкой HTTP {e.code}")
+            except urllib.error.URLError as e:
+                raise ProviderError(f"rusvpn: не удалось подключиться к API: {e.reason}")
+            except Exception as e:
+                raise ProviderError(f"rusvpn: ошибка запроса: {type(e).__name__}: {e}")
+
+            if not isinstance(data, dict) or not data.get("ok"):
+                raise ProviderError("rusvpn: API вернул ответ без ok")
+            nodes, titles = self._parse_nodes(data.get("servers"))
+            if not nodes:
+                raise ProviderError("rusvpn: в ответе API нет доступных серверов")
+
+            with self._lock:
+                self._nodes = nodes
+                self._titles = titles
+                self._nodes_ts = now
+            self._log(f"rusvpn: серверов в списке {len(nodes)}")
+            return dict(nodes), dict(titles)
+
+    @staticmethod
+    def _parse_nodes(raw):
+        """servers -> ({id: {host,port,scheme}}, {id: title}) только для рабочих."""
+        nodes = {}
+        titles = {}
+        if not isinstance(raw, list):
+            return nodes, titles
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            key = _pick(item, "id")
+            host = _pick(item, "domain", "host")
+            if not key or not host:
+                continue
+            key = str(key)
+            try:
+                port = int(_pick(item, "port") or 443)
+            except (TypeError, ValueError):
+                continue
+            if not 0 < port < 65536:
+                continue
+            scheme = str(_pick(item, "scheme") or "https").strip().lower()
+            city = str(_pick(item, "city") or "").strip()
+            country = str(_pick(item, "country") or "").strip()
+            title = " · ".join(part for part in (city, country) if part) or key
+            nodes[key] = {"host": str(host), "port": port, "scheme": scheme}
+            titles[key] = title
+        return nodes, titles
+
+    # -- узел
+    def invalidate(self, key=None):
+        with self._lock:
+            if key is None:
+                self._nodes.clear()
+                self._titles.clear()
+                self._nodes_ts = 0.0
+            else:
+                self._nodes.pop(str(key), None)
+                self._titles.pop(str(key), None)
+
+    def get(self, key=None, force=False):
+        nodes, _ = self._ensure_nodes()
+        name = str(key or "").strip()
+        node = nodes.get(name)
+        if node is None:
+            raise ProviderError(f"rusvpn: сервер '{name}' не найден")
+        return dict(node)
+
+
+# ---------------------------------------------------------------- anonvpn
+
+# Параметры протокола AnonVPN 3.3.4 (снято с расширения Chrome).
+ANONVPN_HMAC_KEY_HEX = (
+    "901734b2192c892f416365f223a6b91717780030770ec6c2f5d8bcab379037f8")
+ANONVPN_SHARED_SECRET_HEX = (
+    "98b84a9c7dd4a12f29b6eb074642174a7e4fff4255b0d2a344d17a6e847505b4")
+ANONVPN_HKDF_INFO = b"AnonVPN-ProxyList-v1"
+ANONVPN_EXT_ID = "pieoffaiheelaipjennepjbhnbdhcfck"
+ANONVPN_EXT_VERSION = "3.3.4"
+ANONVPN_PROTO_VERSION = "1"
+
+# Домены API: пробуем по порядку, рабочий запоминаем. apiget.ru (главный у
+# расширения) сюда не входит: он отвечает 403 version_too_old — приманка.
+ANONVPN_DOMAINS = [
+    "https://t8qr6.1150.ru", "https://m4yw6.adsdzr.ru",
+    "https://c9iv8.booktabs.ru", "https://d2vw9.bot-support.ru",
+    "https://v9zj4.construct2free.ru", "https://x9af6.convetra.ru",
+    "https://g8wk8.apiget.ru", "https://p8ez7.foofle.ru",
+    "https://i6va4.ets2multiplayer.ru", "https://c2pt2.pro100kino.ru",
+    "https://k5pu6.sibirlife.ru", "https://d7ak3.steamcatalog.ru",
+    "https://q8ci2.unkill.ru", "https://w3rm9.ipgeo.ru",
+    "https://x2rm3.1150.ru",
+]
+
+ANONVPN_TIMEOUT = 10
+ANONVPN_LIST_TTL = 300            # список free-узлов, 5 минут
+ANONVPN_CRED_TTL = 6 * 3600       # пароли node_cred, 6 часов
+ANONVPN_CRED_BATCH = 8            # не больше 8 узлов за один node_cred.php
+ANONVPN_FAIL_PAUSE = 15
+ANONVPN_DISK_TTL = 6 * 3600       # дисковый кэш узлов, 6 часов
+ANONVPN_CACHE_VERSION = 1
+
+# S-бокс AES и обратный к нему.
+_AES_SBOX = (
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b,
+    0xfe, 0xd7, 0xab, 0x76, 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0,
+    0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26,
+    0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2,
+    0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0,
+    0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed,
+    0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f,
+    0x50, 0x3c, 0x9f, 0xa8, 0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5,
+    0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec,
+    0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14,
+    0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c,
+    0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d,
+    0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f,
+    0x4b, 0xbd, 0x8b, 0x8a, 0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e,
+    0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e, 0xe1, 0xf8, 0x98, 0x11,
+    0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f,
+    0xb0, 0x54, 0xbb, 0x16,
+)
+_AES_INV_SBOX = (
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e,
+    0x81, 0xf3, 0xd7, 0xfb, 0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87,
+    0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb, 0x54, 0x7b, 0x94, 0x32,
+    0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49,
+    0x6d, 0x8b, 0xd1, 0x25, 0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16,
+    0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92, 0x6c, 0x70, 0x48, 0x50,
+    0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05,
+    0xb8, 0xb3, 0x45, 0x06, 0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02,
+    0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b, 0x3a, 0x91, 0x11, 0x41,
+    0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8,
+    0x1c, 0x75, 0xdf, 0x6e, 0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89,
+    0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b, 0xfc, 0x56, 0x3e, 0x4b,
+    0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59,
+    0x27, 0x80, 0xec, 0x5f, 0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d,
+    0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef, 0xa0, 0xe0, 0x3b, 0x4d,
+    0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63,
+    0x55, 0x21, 0x0c, 0x7d,
+)
+
+
+def _anonvpn_sk2():
+    """Второй ключ подписи, спрятанный в расширении массивом D."""
+    d = [241, 95, 213, 213, 191, 154, 159, 24, 231, 0, 244, 212, 120, 164,
+         148, 122, 228, 119, 152, 168, 244, 244, 51, 146, 97, 39, 88, 197,
+         139, 238, 82, 148]
+    out = bytearray(32)
+    for i in range(32):
+        out[31 - i] = (d[i] ^ 0x5c ^ ((i * 13 + 29) & 0xff)) & 0xff
+    return bytes(out)
+
+
+def _anonvpn_sign(uid, ts, nonce):
+    """(sig, sig2) от строки uid|ts|nonce|ext_id|ext_version."""
+    sig_input = f"{uid}|{ts}|{nonce}|{ANONVPN_EXT_ID}|{ANONVPN_EXT_VERSION}".encode()
+    sig = hmac.new(bytes.fromhex(ANONVPN_HMAC_KEY_HEX), sig_input,
+                   hashlib.sha256).hexdigest()
+    sig2 = hmac.new(_anonvpn_sk2(), sig_input, hashlib.sha256).hexdigest()
+    return sig, sig2
+
+
+def _base36(value):
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    value = int(value)
+    if value <= 0:
+        return "0"
+    out = ""
+    while value:
+        value, rem = divmod(value, 36)
+        out = digits[rem] + out
+    return out
+
+
+def _anonvpn_new_uid():
+    """u_<время base36>_<случайное 5 байт base36, 8 знаков>."""
+    stamp = _base36(int(time.time() * 1000))
+    tail = _base36(int.from_bytes(os.urandom(5), "big")).rjust(8, "0")
+    return f"u_{stamp}_{tail}"
+
+
+def _gmul(a, b):
+    """Умножение в GF(2^8) по модулю AES."""
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xff
+        if hi:
+            a ^= 0x1b
+        b >>= 1
+    return p & 0xff
+
+
+def _aes256_expand_key(key):
+    """32-байтовый ключ -> 15 раундовых ключей по 16 байт."""
+    if len(key) != 32:
+        raise ValueError("AES-256: ключ должен быть 32 байта")
+    words = [list(key[4 * i:4 * i + 4]) for i in range(8)]
+    rcon = 1
+    for i in range(8, 60):
+        temp = list(words[i - 1])
+        if i % 8 == 0:
+            temp = temp[1:] + temp[:1]
+            temp = [_AES_SBOX[b] for b in temp]
+            temp[0] ^= rcon
+            rcon = ((rcon << 1) ^ 0x1b) & 0xff if rcon & 0x80 else (rcon << 1) & 0xff
+        elif i % 8 == 4:
+            temp = [_AES_SBOX[b] for b in temp]
+        words.append([words[i - 8][j] ^ temp[j] for j in range(4)])
+    round_keys = []
+    for rnd in range(15):
+        flat = []
+        for col in range(4):
+            flat.extend(words[4 * rnd + col])
+        round_keys.append(flat)
+    return round_keys
+
+
+def _inv_shift_rows(state):
+    for row in (1, 2, 3):
+        old = [state[row + 4 * col] for col in range(4)]
+        for col in range(4):
+            state[row + 4 * col] = old[(col - row) % 4]
+
+
+def _inv_mix_columns(state):
+    for col in range(4):
+        i = 4 * col
+        a0, a1, a2, a3 = state[i], state[i + 1], state[i + 2], state[i + 3]
+        state[i] = (_gmul(a0, 14) ^ _gmul(a1, 11) ^
+                    _gmul(a2, 13) ^ _gmul(a3, 9))
+        state[i + 1] = (_gmul(a0, 9) ^ _gmul(a1, 14) ^
+                        _gmul(a2, 11) ^ _gmul(a3, 13))
+        state[i + 2] = (_gmul(a0, 13) ^ _gmul(a1, 9) ^
+                        _gmul(a2, 14) ^ _gmul(a3, 11))
+        state[i + 3] = (_gmul(a0, 11) ^ _gmul(a1, 13) ^
+                        _gmul(a2, 9) ^ _gmul(a3, 14))
+
+
+def _aes256_decrypt_block(round_keys, block):
+    state = list(block)
+    for i in range(16):
+        state[i] ^= round_keys[14][i]
+    for rnd in range(13, 0, -1):
+        _inv_shift_rows(state)
+        state = [_AES_INV_SBOX[b] for b in state]
+        for i in range(16):
+            state[i] ^= round_keys[rnd][i]
+        _inv_mix_columns(state)
+    _inv_shift_rows(state)
+    state = [_AES_INV_SBOX[b] for b in state]
+    for i in range(16):
+        state[i] ^= round_keys[0][i]
+    return bytes(state)
+
+
+def _aes256_cbc_decrypt(key, iv, ciphertext):
+    """AES-256-CBC без снятия паддинга (парный к _pkcs7_unpad)."""
+    if len(iv) != 16:
+        raise ValueError("AES-256-CBC: IV должен быть 16 байт")
+    if len(ciphertext) % 16:
+        raise ValueError("AES-256-CBC: длина шифротекста не кратна 16")
+    round_keys = _aes256_expand_key(key)
+    prev = bytes(iv)
+    out = bytearray()
+    for offset in range(0, len(ciphertext), 16):
+        block = ciphertext[offset:offset + 16]
+        plain = _aes256_decrypt_block(round_keys, block)
+        out.extend(bytes(a ^ b for a, b in zip(plain, prev)))
+        prev = block
+    return bytes(out)
+
+
+def _pkcs7_unpad(data):
+    """Снимает PKCS7-паддинг, проверяя его корректность."""
+    if not data:
+        raise ValueError("PKCS7: пустые данные")
+    pad = data[-1]
+    if not 1 <= pad <= 16 or pad > len(data):
+        raise ValueError("PKCS7: неверный паддинг")
+    if data[-pad:] != bytes([pad]) * pad:
+        raise ValueError("PKCS7: неверный паддинг")
+    return data[:-pad]
+
+
+def _hkdf_sha256(ikm, salt, info, length):
+    """HKDF-SHA256 (RFC 5869): extract + expand."""
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    okm = b""
+    block = b""
+    counter = 1
+    while len(okm) < length:
+        block = hmac.new(prk, block + info + bytes([counter]),
+                         hashlib.sha256).digest()
+        okm += block
+        counter += 1
+    return okm[:length]
+
+
+def _anonvpn_is_public_ipv4(text):
+    """Строго валидный публичный IPv4: без ведущих нулей и служебных сетей."""
+    if not isinstance(text, str):
+        return False
+    parts = text.split(".")
+    if len(parts) != 4:
+        return False
+    octets = []
+    for part in parts:
+        if not part.isdigit() or len(part) > 3:
+            return False
+        if len(part) > 1 and part[0] == "0":
+            return False
+        value = int(part)
+        if value > 255:
+            return False
+        octets.append(value)
+    a, b, c, _d = octets
+    if a in (0, 10, 127) or a >= 224:
+        return False
+    if a == 169 and b == 254:
+        return False
+    if a == 172 and 16 <= b <= 31:
+        return False
+    if a == 192 and b == 168:
+        return False
+    if a == 100 and 64 <= b <= 127:
+        return False
+    if a == 192 and b == 0 and c == 2:
+        return False
+    if a == 198 and b == 51 and c == 100:
+        return False
+    if a == 203 and b == 0 and c == 113:
+        return False
+    return True
+
+
+def _anonvpn_decrypt_envelope(uid, envelope):
+    """Конверт {v,ts,iv,ct,mac} -> dict. ProviderError при сбое проверки."""
+    if not isinstance(envelope, dict):
+        raise ProviderError("anonvpn: ответ не конверт")
+    try:
+        ts = int(envelope["ts"])
+        iv = bytes.fromhex(str(envelope["iv"]))
+        ciphertext = bytes.fromhex(str(envelope["ct"]))
+        mac = str(envelope["mac"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise ProviderError(f"anonvpn: битый конверт ({type(e).__name__})")
+
+    km = _hkdf_sha256(bytes.fromhex(ANONVPN_SHARED_SECRET_HEX),
+                      f"{uid}|{ts}".encode(), ANONVPN_HKDF_INFO, 64)
+    enc_key, mac_key = km[:32], km[32:64]
+    expected = hmac.new(
+        mac_key, f"{ANONVPN_EXT_ID}|{ANONVPN_EXT_VERSION}".encode() + iv + ciphertext,
+        hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, mac):
+        raise ProviderError("anonvpn: MAC конверта не совпал")
+
+    plain = _pkcs7_unpad(_aes256_cbc_decrypt(enc_key, iv, ciphertext))
+    try:
+        return json.loads(plain.decode("utf-8"))
+    except ValueError as e:
+        raise ProviderError(f"anonvpn: разбор конверта ({type(e).__name__})")
+
+
+class AnonVpnProvider(Provider):
+    """AnonVPN: free-узлы из зашифрованного списка, пароли — из node_cred.
+
+    Протокол снят с расширения AnonVPN 3.3.4: подписанный POST, ответ —
+    зашифрованный конверт (HKDF + AES-256-CBC + HMAC). Всё на стандартной
+    библиотеке, без cryptography: AES-256 реализован здесь же.
+
+    Список free-узлов кэшируется на list_ttl (300 с), пароли — на
+    cred_ttl (6 ч). Домены перебираются по порядку, рабочий запоминается.
+    """
+
+    type = "anonvpn"
+    scheme = "http"
+    auth = "basic"
+    source = "api"
+    rotate = "per_session"
+
+    def __init__(self, name, config, install_id=None, log=None):
+        super().__init__(name, config, install_id, log)
+        cfg = self.config
+        domains = cfg.get("domains")
+        if isinstance(domains, str):
+            domains = [domains]
+        self.domains = [d.rstrip("/") for d in (domains or ANONVPN_DOMAINS)
+                        if isinstance(d, str) and d]
+        try:
+            self.timeout = float(cfg.get("timeout") or ANONVPN_TIMEOUT)
+        except (TypeError, ValueError):
+            self.timeout = float(ANONVPN_TIMEOUT)
+        if self.timeout <= 0:
+            self.timeout = float(ANONVPN_TIMEOUT)
+        self.list_ttl = ANONVPN_LIST_TTL
+        self.cred_ttl = ANONVPN_CRED_TTL
+        cache_path = cfg.get("cache_path")
+        if not isinstance(cache_path, str) or not cache_path.strip():
+            cache_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "..", "dist", "config", "anonvpn_cache.json")
+        self.cache_path = os.path.normpath(cache_path)
+        self._log = log or (lambda message: None)
+        self._lock = threading.Lock()
+        self._load_lock = threading.Lock()   # single-flight списка узлов
+        self._cred_lock = threading.Lock()   # single-flight паролей
+        self._cache_lock = threading.Lock()  # ленивый дисковый кэш
+        self._cache = None                   # загружается при первом обращении
+        self._domain = ""
+        self._nodes = {}                     # "host:port" -> {host,port,title}
+        self._nodes_ts = 0.0
+        self._nodes_error = None             # (until_ts, message)
+        self._creds = {}                     # "host:port" -> (expires_ts, {username,password})
+        self._sessions = {}                  # "host:port" -> (expires_ts, session)
+
+    # -- запросы
+    def _domain_order(self):
+        active = self._domain
+        order = [active] if active else []
+        order.extend(d for d in self.domains if d != active)
+        return order
+
+    def _post(self, domain, path, payload):
+        uid = _anonvpn_new_uid()
+        ts = int(time.time())
+        nonce = os.urandom(16).hex()
+        sig, sig2 = _anonvpn_sign(uid, ts, nonce)
+        headers = {
+            "User-Agent": JSON_UA,
+            "Content-Type": "application/json",
+            "X-AnonVPN-Proto": ANONVPN_PROTO_VERSION,
+            "X-AnonVPN-Version": ANONVPN_EXT_VERSION,
+            "X-AnonVPN-ExtID": ANONVPN_EXT_ID,
+            "X-AnonVPN-UID": uid,
+            "X-AnonVPN-Timestamp": str(ts),
+            "X-AnonVPN-Nonce": nonce,
+            "X-AnonVPN-Sig": sig,
+            "X-AnonVPN-Sig2": sig2,
+        }
+        data = json.dumps(payload).encode() if payload is not None else b""
+        request = urllib.request.Request(domain + path, data=data,
+                                         headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout,
+                                        context=_SSL) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as e:
+            raise ProviderError(f"HTTP {e.code}")
+        except Exception as e:
+            raise ProviderError(f"{type(e).__name__}: {e}")
+        return uid, body
+
+    def _request_envelope(self, path, payload):
+        """POST по всем доменам до первого валидного конверта."""
+        last = "нет доменов"
+        for domain in self._domain_order():
+            try:
+                uid, body = self._post(domain, path, payload)
+                envelope = json.loads(body.decode("utf-8", "replace"))
+                data = _anonvpn_decrypt_envelope(uid, envelope)
+            except Exception as e:
+                last = f"{domain}: {type(e).__name__}: {e}"
+                continue
+            self._domain = domain
+            return data
+        raise ProviderError(f"anonvpn: все домены недоступны ({last})")
+
+    # -- дисковый кэш
+    def _cache_empty(self):
+        return {"version": ANONVPN_CACHE_VERSION, "saved_at": 0,
+                "domain": "", "nodes": {}, "creds": {}}
+
+    def _cache_loaded(self):
+        """Ленивая загрузка: None -> читаем файл, ошибки глотаем."""
+        if self._cache is None:
+            data = None
+            try:
+                with open(self.cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = None
+            if not isinstance(data, dict):
+                data = self._cache_empty()
+            for key in ("nodes", "creds"):
+                if not isinstance(data.get(key), dict):
+                    data[key] = {}
+            self._cache = data
+        return self._cache
+
+    def _cache_write(self):
+        """Атомарная запись; при любой ошибке просто живём без кэша."""
+        tmp = None
+        try:
+            folder = os.path.dirname(self.cache_path) or "."
+            os.makedirs(folder, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=folder, prefix=".anonvpn-",
+                                       suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self._cache, f, ensure_ascii=False)
+            os.replace(tmp, self.cache_path)
+            tmp = None
+        except Exception:
+            pass
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+
+    def _cache_save_nodes(self, nodes):
+        with self._cache_lock:
+            data = self._cache_loaded()
+            data["version"] = ANONVPN_CACHE_VERSION
+            data["saved_at"] = int(time.time())
+            data["domain"] = self._domain
+            data["nodes"] = {key: dict(node) for key, node in nodes.items()}
+            self._cache_write()
+
+    def _cache_save_creds(self, updates):
+        now = time.time()
+        with self._cache_lock:
+            data = self._cache_loaded()
+            creds = data.setdefault("creds", {})
+            for key, (expires, info) in updates.items():
+                creds[key] = {"u": info["username"], "p": info["password"],
+                              "exp": int(expires)}
+            data["creds"] = {
+                key: value for key, value in creds.items()
+                if isinstance(value, dict)
+                and int(value.get("exp") or 0) > now
+                and value.get("u") and value.get("p")}
+            self._cache_write()
+
+    def _cache_nodes(self):
+        """Годные узлы с диска: не старше 6 ч и только публичные адреса."""
+        now = time.time()
+        with self._cache_lock:
+            data = self._cache_loaded()
+            try:
+                saved_at = int(data.get("saved_at") or 0)
+            except (TypeError, ValueError):
+                saved_at = 0
+            if not saved_at or now - saved_at > ANONVPN_DISK_TTL:
+                return {}
+            raw = data.get("nodes") or {}
+            nodes = {}
+            for key, node in raw.items():
+                if not isinstance(node, dict):
+                    continue
+                host = node.get("host")
+                if not _anonvpn_is_public_ipv4(host):
+                    continue
+                try:
+                    port = int(node.get("port"))
+                except (TypeError, ValueError):
+                    continue
+                if not 0 < port < 65536:
+                    continue
+                title = node.get("title") or str(host)
+                nodes[f"{host}:{port}"] = {"host": str(host), "port": port,
+                                           "title": str(title)}
+            return nodes
+
+    def _cache_credential(self, key):
+        """Не истёкший пароль с диска в виде (expires_ts, cred)."""
+        now = time.time()
+        with self._cache_lock:
+            data = self._cache_loaded()
+            entry = (data.get("creds") or {}).get(key)
+            if not isinstance(entry, dict):
+                return None
+            try:
+                expires = int(entry.get("exp") or 0)
+            except (TypeError, ValueError):
+                return None
+            if expires <= now or not entry.get("u") or not entry.get("p"):
+                return None
+            return expires, {"username": str(entry["u"]),
+                             "password": str(entry["p"])}
+
+    # -- список узлов
+    @staticmethod
+    def _parse_proxies(data):
+        proxies = data.get("proxies") if isinstance(data, dict) else None
+        if not isinstance(proxies, list):
+            return {}
+        nodes = {}
+        for item in proxies:
+            if not isinstance(item, dict) or item.get("type") != "free":
+                continue
+            host = item.get("host")
+            port = item.get("port")
+            if not host or not port:
+                continue
+            if not _anonvpn_is_public_ipv4(host):
+                continue
+            try:
+                port_int = int(port)
+            except (TypeError, ValueError):
+                continue
+            if not 0 < port_int < 65536:
+                continue
+            country = str(item.get("country") or "").strip()
+            key = f"{host}:{port_int}"
+            title = f"{country} · {host}" if country else str(host)
+            nodes[key] = {"host": str(host), "port": port_int, "title": title}
+        return nodes
+
+    def _ensure_nodes(self):
+        now = time.time()
+        with self._lock:
+            if self._nodes and now - self._nodes_ts < self.list_ttl:
+                return dict(self._nodes)
+            if self._nodes_error and now < self._nodes_error[0]:
+                raise ProviderError(self._nodes_error[1])
+        with self._load_lock:
+            now = time.time()
+            with self._lock:
+                if self._nodes and now - self._nodes_ts < self.list_ttl:
+                    return dict(self._nodes)
+                if self._nodes_error and now < self._nodes_error[0]:
+                    raise ProviderError(self._nodes_error[1])
+            error = None
+            nodes = {}
+            try:
+                data = self._request_envelope(
+                    f"/AnonVPN/version/{ANONVPN_EXT_VERSION}/proxy_list.php", None)
+                nodes = self._parse_proxies(data)
+            except ProviderError as e:
+                error = e
+            if nodes:
+                self._cache_save_nodes(nodes)
+                with self._lock:
+                    self._nodes = nodes
+                    self._nodes_ts = time.time()
+                    self._nodes_error = None
+                self._log(f"anonvpn: узлов в пуле {len(nodes)} ({self._domain})")
+                return dict(nodes)
+            # Пустой/поддельный ответ или сетевой сбой — берём прошлый
+            # удачный список с диска, если он ещё свежий.
+            disk_nodes = self._cache_nodes()
+            if disk_nodes:
+                with self._lock:
+                    self._nodes = disk_nodes
+                    self._nodes_ts = time.time()
+                    self._nodes_error = None
+                self._log(f"anonvpn: узлов из дискового кэша {len(disk_nodes)}")
+                return dict(disk_nodes)
+            if error is not None:
+                message = str(error)
+            else:
+                message = ("anonvpn: сервер отдал пустой или тестовый "
+                           "список, узлов нет")
+            with self._lock:
+                self._nodes_error = (time.time() + ANONVPN_FAIL_PAUSE, message)
+            raise ProviderError(message)
+
+    def servers(self):
+        nodes = self._ensure_nodes()
+        return [(key, nodes[key]["title"]) for key in nodes]
+
+    # -- пароли
+    def _fetch_credentials(self, keys):
+        keys = [str(key) for key in keys if key]
+        for start in range(0, len(keys), ANONVPN_CRED_BATCH):
+            batch = keys[start:start + ANONVPN_CRED_BATCH]
+            data = self._request_envelope(
+                f"/AnonVPN/version/{ANONVPN_EXT_VERSION}/node_cred.php",
+                {"nodes": batch})
+            creds = data.get("creds") if isinstance(data, dict) else None
+            if not isinstance(creds, dict):
+                continue
+            now = time.time()
+            updates = {}
+            with self._lock:
+                for key, info in creds.items():
+                    if not isinstance(info, dict):
+                        continue
+                    user = info.get("username")
+                    pwd = info.get("password")
+                    if not user or not pwd:
+                        continue
+                    entry = (now + self.cred_ttl,
+                             {"username": str(user), "password": str(pwd)})
+                    self._creds[str(key)] = entry
+                    updates[str(key)] = entry
+            if updates:
+                self._cache_save_creds(updates)
+
+    def _credential(self, key, force=False):
+        now = time.time()
+        with self._lock:
+            entry = self._creds.get(key)
+        if entry and not force and now < entry[0]:
+            return entry[1]
+        with self._cred_lock:
+            now = time.time()
+            with self._lock:
+                entry = self._creds.get(key)
+            if entry and not force and now < entry[0]:
+                return entry[1]
+            try:
+                self._fetch_credentials([key])
+            except ProviderError:
+                pass
+            with self._lock:
+                entry = self._creds.get(key)
+            if entry and time.time() < entry[0]:
+                return entry[1]
+        disk = self._cache_credential(key)
+        if disk:
+            expires, cred = disk
+            with self._lock:
+                self._creds[key] = (expires, cred)
+            return cred
+        raise ProviderError(f"anonvpn: не удалось получить пароль для узла {key}")
+
+    # -- сессии
+    def get(self, key=None, force=False):
+        name = str(key or "").strip()
+        nodes = self._ensure_nodes()
+        node = nodes.get(name)
+        if node is None:
+            raise ProviderError(f"anonvpn: узел '{name}' не найден в списке")
+        now = time.time()
+        with self._lock:
+            cached = self._sessions.get(name)
+        if cached and not force and now < cached[0]:
+            return dict(cached[1])
+
+        cred = self._credential(name, force=force)
+        session = {
+            "host": node["host"],
+            "port": int(node["port"]),
+            "scheme": "http",
+            "username": cred["username"],
+            "password": cred["password"],
+            "expires_at": int((time.time() + self.session_ttl) * 1000),
+            "source": "anonvpn",
+        }
+        with self._lock:
+            self._sessions[name] = (time.time() + self.session_ttl, session)
+        return dict(session)
+
+    def peek(self, key=None):
+        name = str(key or "").strip()
+        now = time.time()
+        with self._lock:
+            cached = self._sessions.get(name)
+        if cached and now < cached[0]:
+            return dict(cached[1])
+        return None
+
+    def invalidate(self, key=None):
+        with self._lock:
+            if key is None:
+                self._sessions.clear()
+                self._creds.clear()
+            else:
+                name = str(key)
+                self._sessions.pop(name, None)
+                self._creds.pop(name, None)
+
+
 # ---------------------------------------------------------------- unified
 
 # Источники, узлы которых работают только как HTTPS-прокси на 443.
@@ -1313,6 +2177,14 @@ def build_registry(settings, install_id, log=None):
     raw = settings.get("providers")
     if not isinstance(raw, dict) or not raw:
         raw = _copy_defaults()
+    else:
+        missing = [n for n in DEFAULT_PROVIDERS if n not in raw]
+        if missing:
+            raw = dict(raw)
+            for name in missing:
+                raw[name] = dict(DEFAULT_PROVIDERS[name])
+                if log:
+                    log(f"provider {name}: добавлен из умолчаний")
 
     # Верхнеуровневый allow_browser_cache (галочка GUI) относится к Bunny:
     # аккуратно переносим его в конфиг провайдера, не затирая явное значение.

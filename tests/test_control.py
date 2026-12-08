@@ -211,11 +211,146 @@ class ControlApiTest(unittest.TestCase):
             self.assertIn("ping_ms", item)
             self.assertIn("alive", item)
             self.assertIn("current", item)
+        self.assertIn("places", data)
+        self.assertTrue(data["places"])
         if data["servers"]:
             self.assertEqual(data["best"], {"provider": data["servers"][0]["provider"],
                                             "key": data["servers"][0]["key"]})
         else:
             self.assertIsNone(data["best"])
+
+    def test_places_endpoint(self):
+        status, body = self.get("/bunny-bridge-places")
+        self.assertEqual(status, 200)
+        import json
+        data = json.loads(body)
+        self.assertEqual(data["current_place"], "Германия")
+        self.assertTrue(data["autoswitch"])
+        germany = [item for item in data["places"]
+                   if item["place"] == "Германия" and item["short"] == "BN"]
+        self.assertEqual(len(germany), 1)
+        place = germany[0]
+        self.assertEqual(place["name"], "Германия · BN")
+        self.assertEqual(place["best_key"], "frankfurt")
+        self.assertTrue(place["current"])
+        for field in ("provider", "short", "best_title", "host", "port",
+                      "ping_ms", "alive", "total", "providers", "current"):
+            self.assertIn(field, place)
+        self.assertIn("bunny", place["providers"])
+
+    def test_place_grouping_dedup_and_providers(self):
+        from unittest import mock
+        rows = [
+            {"provider": "bunny", "key": "frankfurt_backup_5", "title": "Франкфурт",
+             "ping_ms": 700, "alive": True, "current": False},
+            {"provider": "bunny", "key": "frankfurt_backup_7", "title": "Германия · BN",
+             "ping_ms": 173, "alive": True, "current": False},
+            {"provider": "unified", "key": "bunny:frankfurt_backup_7",
+             "title": "Германия · BN", "ping_ms": 120, "alive": True, "current": True},
+            {"provider": "censor", "key": "ct-relay-ru-14", "title": "Россия · CT",
+             "ping_ms": 260, "alive": True, "current": False},
+            {"provider": "dp", "key": "auto", "title": "Авто-пул",
+             "ping_ms": 400, "alive": True, "current": False},
+            {"provider": "unified", "key": "dp:auto", "title": "Россия · DP",
+             "ping_ms": 300, "alive": True, "current": False},
+            {"provider": "browsec", "key": "lv", "title": "Browsec Латвия · lv",
+             "ping_ms": None, "alive": True, "current": False},
+            {"provider": "anonvpn", "key": "1.2.3.4:1000", "title": "SE · 1.2.3.4",
+             "ping_ms": None, "alive": True, "current": False},
+        ]
+        addresses = {
+            "frankfurt_backup_7": ("1.2.3.4", 6443),
+            "bunny:frankfurt_backup_7": ("1.2.3.4", 6443),
+            "auto": ("45.130.130.220", 8000),
+            "dp:auto": ("45.130.130.220", 8000),
+        }
+        with mock.patch.object(
+                bunny_bridge, "_node_address",
+                side_effect=lambda provider, key: addresses.get(key, (None, None))):
+            places = bunny_bridge.place_rows(rows)
+
+        self.assertEqual([item["name"] for item in places],
+                         ["Германия · BN", "Россия · CT", "Россия · DP",
+                          "Латвия · BR", "Швеция · AV"])
+        keys = [(item["place"], item["short"]) for item in places]
+        self.assertEqual(len(keys), len(set(keys)))
+        seen = set()
+        for item in places:
+            if item["host"]:
+                address = (item["host"], item["port"])
+                self.assertNotIn(address, seen)
+                seen.add(address)
+
+        germany = places[0]
+        self.assertEqual(germany["provider"], "bunny")
+        self.assertEqual(germany["best_key"], "frankfurt_backup_7")
+        self.assertEqual(germany["ping_ms"], 120)
+        self.assertEqual(germany["providers"], ["bunny", "unified"])
+        self.assertEqual(germany["total"], 2)
+        self.assertTrue(germany["current"])
+
+        dp = [item for item in places if item["short"] == "DP"][0]
+        self.assertEqual(dp["provider"], "dp")
+        self.assertEqual(dp["best_key"], "auto")
+        self.assertEqual(dp["ping_ms"], 300)
+        self.assertEqual(dp["providers"], ["dp", "unified"])
+        self.assertEqual(dp["total"], 1)
+        self.assertTrue(all(item["short"] != "UN" for item in places))
+
+    def test_autoconnect_prefers_fastest_live_node(self):
+        bunny_bridge.record_latency("bunny", "frankfurt", False)
+        bunny_bridge.record_latency("bunny", "netherlands_free", True, 40)
+        bunny_bridge.record_latency("bunny", "vienna_free", True, 200)
+        self.assertTrue(bunny_bridge.autoconnect_best())
+        self.assertEqual(bunny_bridge.current_provider(), "bunny")
+        self.assertEqual(bunny_bridge.current_server(), "netherlands_free")
+        saved = _helpers.read_settings(self.settings_path)
+        self.assertEqual(saved["current_server"], "netherlands_free")
+        # Узел без адреса (у Bunny сессии ещё нет) остаётся допустимым.
+        self.assertIsNone(bunny_bridge._providers["bunny"].peek("netherlands_free"))
+
+    def test_diag_endpoint_hides_password(self):
+        import json
+        from unittest import mock
+
+        class Response:
+            def __init__(self, code, body):
+                self.code, self.body = code, body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def getcode(self):
+                return self.code
+
+            def read(self, _size=None):
+                return self.body
+
+        class Opener:
+            def open(self, request, timeout=None):
+                self.timeout = timeout
+                if "ipify" in request.full_url:
+                    return Response(200, b"9.8.7.6")
+                return Response(200, b"ok")
+
+        opener = Opener()
+        session = {"host": "1.2.3.4", "port": 8080, "scheme": "http",
+                   "username": "user", "password": "super-secret", "expires_at": 0}
+        with mock.patch.object(bunny_bridge, "get_session", return_value=session), \
+                mock.patch.object(bunny_bridge.urllib.request, "build_opener",
+                                  return_value=opener):
+            status, body = self.get("/bunny-bridge-diag")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["exit_ip"], "9.8.7.6")
+        self.assertEqual(data["current"], "bunny:frankfurt")
+        self.assertEqual(len(data["checks"]), 3)
+        self.assertNotIn("super-secret", body)
+        self.assertNotIn("user:super-secret", body)
 
 
 if __name__ == "__main__":
