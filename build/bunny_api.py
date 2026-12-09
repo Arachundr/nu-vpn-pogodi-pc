@@ -46,7 +46,7 @@ SERVER_TITLES = {
 }
 
 EXTENSION_ID = "lklimgabcbcgnpdmhcgeomcpigimjdfe"
-CLIENT_VERSION = "2.0.73"
+CLIENT_VERSION = "2.0.75"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 SESSION_TTL_DEFAULT_MS = 30 * 60 * 1000
