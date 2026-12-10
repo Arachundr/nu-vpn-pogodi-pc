@@ -29,14 +29,17 @@ CATALOG_URL = API_BASE + "/api/extension-servers-20261111-ext1"
 
 # Бесплатные серверы Bunny (fallback, если каталог недоступен).
 SERVERS = [
-    "frankfurt", "frankfurt_backup_7", "frankfurt_backup_8",
-    "frankfurt_backup_13", "frankfurt_backup_14", "frankfurt_backup_15",
-    "frankfurt_backup_16", "frankfurt_backup_19", "frankfurt_backup_21",
-    "frankfurt_backup_22", "frankfurt_backup_23", "frankfurt_backup_24",
-    "frankfurt_backup_25", "frankfurt_backup_26", "frankfurt_backup_27",
-    "frankfurt_backup_28", "netherlands_free", "netherlands_backup_8",
-    "netherlands_backup_9", "netherlands_backup_10", "vienna_free",
-    "vienna_free_2", "vienna_free_3", "vienna_free_5", "vienna_free_6",
+    "frankfurt", "frankfurt_backup_5", "frankfurt_backup_7",
+    "frankfurt_backup_8", "frankfurt_backup_9", "frankfurt_backup_10",
+    "frankfurt_backup_11", "frankfurt_backup_13", "frankfurt_backup_14",
+    "frankfurt_backup_15", "frankfurt_backup_16", "frankfurt_backup_17",
+    "frankfurt_backup_18", "frankfurt_backup_19", "frankfurt_backup_20",
+    "frankfurt_backup_21", "frankfurt_backup_22", "frankfurt_backup_23",
+    "frankfurt_backup_24", "frankfurt_backup_25", "frankfurt_backup_26",
+    "frankfurt_backup_27", "frankfurt_backup_28", "netherlands_backup_8",
+    "netherlands_backup_9", "netherlands_backup_10", "netherlands_free",
+    "vienna_free", "vienna_free_2", "vienna_free_3", "vienna_free_5",
+    "vienna_free_6",
 ]
 SERVER_TITLES = {
     key: ("Франкфурт" if key.startswith("frankfurt")
@@ -46,7 +49,7 @@ SERVER_TITLES = {
 }
 
 EXTENSION_ID = "lklimgabcbcgnpdmhcgeomcpigimjdfe"
-CLIENT_VERSION = "2.0.75"
+CLIENT_VERSION = "2.0.76"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 SESSION_TTL_DEFAULT_MS = 30 * 60 * 1000
