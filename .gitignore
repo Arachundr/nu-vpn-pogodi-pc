@@ -24,3 +24,8 @@ _audit/test-dist/
 .idea/
 build/catalog_cache.json
 dist/config/anonvpn_cache.json
+
+# release archives live in GitHub Releases, not in the source tree
+_audit/release/
+nu-vpn-pogodi-pc-*.zip
+dist/bridge/catalog_cache.json

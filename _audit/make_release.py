@@ -20,7 +20,12 @@ EXCLUDE_EXACT = {
     "config/settings.json",
     "config/install_id.txt",
     "config/system_proxy_backup.json",
+    "config/anonvpn_cache.json",
     "bridge/catalog_cache.json",
+    # legacy build from before the rebrand: never ship it next to NuVpnPogodi.exe
+    "BunnySwitch.exe",
+    "BunnySwitch.exe.config",
+    "BunnySwitch.ico",
 }
 EXCLUDE_PATTERNS = ("*.old", "*.bak*", "*.tmp", "*.log", ".ds_store")
 

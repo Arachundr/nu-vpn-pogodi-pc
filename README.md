@@ -46,3 +46,9 @@ _audit/   исторические скрипты аудита, baseline и ск
 
 `config/install_id.txt` и `dist/config/settings.json` генерируются локально при первом
 запуске и в репозиторий не коммитятся: это идентификатор установки и настройки машины.
+
+## Скачать готовую сборку
+
+Готовая портативная сборка лежит в разделе Releases: https://github.com/Arachundr/nu-vpn-pogodi-pc/releases/latest
+
+Скачивать нужно файл nu-vpn-pogodi-pc-<версия>-portable.zip из Releases. Архивы в _audit/release/ — локальные заготовки прошлых версий, их брать не нужно. В исходниках нет dist/python, dist/ProxyBridge и *.exe, поэтому скачанный Code ZIP не запускается.
