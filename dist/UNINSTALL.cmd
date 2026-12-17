@@ -6,9 +6,14 @@ title NuVpnPogodi - удаление
 set "DRY="
 if /i "%DRYRUN%"=="1" set "DRY=1"
 if /i "%~1"=="--dry-run" set "DRY=1"
+set "FORCE="
+if /i "%~1"=="--force" set "FORCE=1"
 
 set "R=%~dp0"
 if "%R:~-1%"=="\" set "R=%R:~0,-1%"
+
+set "OWNED="
+if exist "%R%\config\proxybridge_owned.txt" set "OWNED=1"
 
 if not defined DRY (
   net session >nul 2>&1
@@ -80,15 +85,15 @@ call :deltask "\BunnySwitch"
 
 echo.
 echo [4/7] Останавливаю и удаляю службу ProxyBridgeSvc...
-call :delsvc ProxyBridgeSvc
+call :maybe_delsvc ProxyBridgeSvc
 
 echo.
 echo [5/7] Останавливаю и удаляю службу WinDivert...
-call :delsvc WinDivert
+call :maybe_delsvc WinDivert
 
 echo.
-echo [6/7] Удаляю профили и временные файлы...
-call :rmdir "%APPDATA%\ProxyBridge"
+echo [6/7] Удаляю свой профиль и временные файлы...
+call :rmfile "%APPDATA%\ProxyBridge\profiles\NuVpnPogodi.pbprofile"
 call :rmdir "%LOCALAPPDATA%\BunnySwitch"
 call :rmfile "%TEMP%\BunnySwitch-gui.log"
 call :rmfile "%TEMP%\bs_*.txt"
@@ -122,6 +127,11 @@ if defined DRY echo  Режим сухого прогона: ни одна ко�
 echo  Выполнено: %OK%
 echo  Пропущено: %SKIP%
 echo  Ошибок: %FAIL%
+if not defined OWNED if not defined FORCE (
+  echo.
+  echo  Службы ProxyBridge/WinDivert оставлены: эта установка их не создавала.
+  echo  Если нужно удалить и их, запустите: UNINSTALL.cmd --force
+)
 echo.
 echo Если после удаления пропал интернет в браузере - запусти FIX-INTERNET.cmd
 echo.
@@ -174,6 +184,13 @@ if errorlevel 1 (
   echo   [OK] задача %~1 удалена
   set /a OK+=1
 )
+exit /b 0
+
+:maybe_delsvc
+if defined OWNED goto :delsvc
+if defined FORCE goto :delsvc
+echo   [ПРОПУЩЕНО] служба %~1 не создана этой программой
+set /a SKIP+=1
 exit /b 0
 
 :delsvc

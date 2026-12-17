@@ -360,6 +360,7 @@ class SessionManager:
         self._fetch_ts = {}       # server_key -> время последней удачной загрузки
         self._last_error = ""
         self._paused_until = 0.0  # до этого времени API не дёргаем (был 429)
+        self._fail_until = {}     # server_key -> до какого времени не дёргать API
 
     @property
     def last_error(self):
@@ -397,12 +398,16 @@ class SessionManager:
         with self._lock:
             cached = self._cache.get(server_key)
             pause_left = self._paused_until - now
+            fail_left = self._fail_until.get(server_key, 0.0) - now
         if pause_left > 0 and cached:
             self._log(f"api paused {int(pause_left)}s after 429: "
                       f"cached session for {server_key}")
             return cached
         if cached and not force and self._fresh(cached):
             return cached
+        if fail_left > 0 and not force:
+            raise SessionError(
+                f"api unavailable for {server_key} ({int(fail_left)}s)")
         return None
 
     def get(self, server_key, force=False):
@@ -451,14 +456,19 @@ class SessionManager:
                     self._cache[server_key] = session
                     self._fetch_ts[server_key] = time.monotonic()
                     self._paused_until = 0.0
+                    self._fail_until.pop(server_key, None)
                 self._last_error = ""
                 return session
             except SessionError as e:
                 self._last_error = str(e)
                 self._log(f"api session failed for {server_key}: {e}")
-                if _is_rate_limited(e):
-                    with self._lock:
+                delay = 600.0 if "503" in str(e) or "unavailable" in str(e).lower() \
+                    else 180.0
+                with self._lock:
+                    self._fail_until[server_key] = time.time() + delay
+                    if _is_rate_limited(e):
                         self._paused_until = time.time() + RATE_LIMIT_PAUSE_SEC
+                if _is_rate_limited(e):
                     self._log(f"api 429: пауза {int(RATE_LIMIT_PAUSE_SEC)} с "
                               f"перед следующим запросом сессии")
 

@@ -6,6 +6,12 @@ title NuVpnPogodi - починка интернета
 set "DRY="
 if /i "%DRYRUN%"=="1" set "DRY=1"
 if /i "%~1"=="--dry-run" set "DRY=1"
+set "FORCE="
+if /i "%~1"=="--force" set "FORCE=1"
+set "R=%~dp0"
+if "%R:~-1%"=="\" set "R=%R:~0,-1%"
+set "OWNED="
+if exist "%R%config\proxybridge_owned.txt" set "OWNED=1"
 
 if not defined DRY (
   net session >nul 2>&1
@@ -31,8 +37,8 @@ if defined DRY echo  РЕЖИМ СУХОГО ПРОГОНА: ни одна ко�
 echo.
 
 echo [1/4] Останавливаю и удаляю службы перехвата...
-call :delsvc ProxyBridgeSvc
-call :delsvc WinDivert
+call :maybe_delsvc ProxyBridgeSvc
+call :maybe_delsvc WinDivert
 
 echo.
 echo [2/4] Выключаю системный прокси...
@@ -101,8 +107,18 @@ if "%FAIL%"=="0" (
 ) else (
   echo Если интернет так и не появился - перезагрузи компьютер.
 )
+if not defined OWNED if not defined FORCE (
+  echo Если проблема в службах ProxyBridge/WinDivert, запусти: FIX-INTERNET.cmd --force
+)
 echo.
 pause
+exit /b 0
+
+:maybe_delsvc
+if defined OWNED goto :delsvc
+if defined FORCE goto :delsvc
+echo   [ПРОПУЩЕНО] служба %~1 не создана этой программой
+set /a SKIP+=1
 exit /b 0
 
 :delsvc

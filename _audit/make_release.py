@@ -19,6 +19,8 @@ RELEASE_DIR = AUDIT / "release"
 EXCLUDE_EXACT = {
     "config/settings.json",
     "config/install_id.txt",
+    "config/bridge_token.txt",
+    "config/proxybridge_owned.txt",
     "config/system_proxy_backup.json",
     "config/anonvpn_cache.json",
     "bridge/catalog_cache.json",
@@ -67,6 +69,9 @@ def verify_zip(out_path, default_bytes):
         names = zf.namelist()
         if any("install_id" in name for name in names):
             problems.append("в архиве есть запись install_id")
+        if any(name.endswith(("bridge_token.txt", "proxybridge_owned.txt"))
+               for name in names):
+            problems.append("в архиве остался служебный токен/маркер")
         if "config/install_id.txt" in names:
             problems.append("в архиве есть config/install_id.txt")
         if "config/settings.json" not in names:
@@ -78,7 +83,7 @@ def verify_zip(out_path, default_bytes):
 
 def main():
     parser = argparse.ArgumentParser(description="Собрать чистый архив Nu-VPN-pogodi-PC")
-    parser.add_argument("--version", default="4.1", help="версия для имени архива")
+    parser.add_argument("--version", default="4.4", help="версия для имени архива")
     args = parser.parse_args()
 
     if not SOURCE.is_dir():
@@ -90,7 +95,7 @@ def main():
 
     default_bytes = DEFAULT_SETTINGS.read_bytes()
     RELEASE_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = RELEASE_DIR / f"Nu-VPN-pogodi-PC-{args.version}.zip"
+    out_path = RELEASE_DIR / f"nu-vpn-pogodi-pc-{args.version}-portable.zip"
 
     files = collect_files()
     build_zip(files, default_bytes, out_path)

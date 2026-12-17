@@ -82,6 +82,22 @@ class SessionSingleFlightTest(unittest.TestCase):
         self.assertEqual(self.calls, 1)
         self.assertEqual(len(results), 8)
 
+    def test_503_is_cached_and_not_repeated(self):
+        calls = [0]
+
+        def fail(server_key, install_id, timeout=15):
+            calls[0] += 1
+            raise bunny_api.SessionError(
+                'api http 503 {"success":false,"error":"proxy_auth_session_unavailable"}')
+
+        bunny_api.request_session = fail
+        manager = bunny_api.SessionManager("install-test", log=lambda m: None,
+                                           allow_browser_cache=False)
+        for _ in range(3):
+            with self.assertRaises(bunny_api.SessionError):
+                manager.get("vienna_free_3")
+        self.assertEqual(calls[0], 1, "после 503 API не должно дёргаться снова")
+
 
 class _FakeResponse(object):
     def __init__(self, payload):

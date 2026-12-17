@@ -18,9 +18,12 @@ HTTP-прокси Bunny. Сессия берётся из API (без брауз
 
 import argparse
 import base64
+import ctypes
+import hmac
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import sys
@@ -29,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -54,15 +58,19 @@ CHECK_TIMEOUT = 8
 CHECK_HOST = "www.gstatic.com"
 CHECK_PORT = 443
 FAILS_TO_SWITCH = 2
+MANUAL_PIN_SEC = 300         # ручной выбор сервера держим 5 минут: авто не отбирает
 NODE_PAUSE_SEC = 600         # узел, упавший 2 раза подряд, отдыхает 10 минут
 LOG_THROTTLE_SEC = 30        # не чаще одной строки на ключ за этот интервал
 PING_INTERVAL = 300          # фоновый замер задержек всех узлов — раз в 5 минут
 PING_START_DELAY = 20        # первый замер — через 20 секунд после старта моста
 PING_LIMIT = 40              # сколько узлов проверять за один проход
 PING_PARALLEL = 8            # сколько проверок идёт одновременно
+PROVIDER_FAIL_PAUSE = 120    # недоступный провайдер не дёргаем повторно 2 минуты
 AUTOCONNECT_PROBES = 8       # сколько узлов прозвонить на холодном старте
 DIAG_TIMEOUT = 8             # таймаут проверки api.ipify/t.me/telegram
 DIAG_TARGETS = ("https://api.ipify.org", "https://t.me", "https://web.telegram.org")
+DEEP_TIMEOUT = 8             # реальная проверка «сайт открывается», не только CONNECT
+DEEP_FALLBACK_URL = "https://api.ipify.org"
 
 PLACE_SHORT = {
     "bunny": "BN", "censor": "CT", "dp": "DP",
@@ -104,13 +112,20 @@ _state = {
     "stopping": False,
     "last_activity": 0,
     "active_conns": 0,
+    "traffic_ok": None,      # None — ещё не проверяли; True/False — реальный запрос
+    "last_deep_check": 0,
+    "deep_error": "",
 }
 
 _providers = {}          # name -> provider
 _settings = {}           # последний нормализованный settings.json
 _INSTALL_ID = ""
+_CONTROL_TOKEN = ""      # токен для изменяющих запросов; пустой = закрыто
 _LOG_THROTTLE = {}       # ключ -> (время последней записи, сколько повторов скрыто)
 _NODE_FAILS = {}         # (провайдер, узел) -> [подряд, пауза_до]
+_MANUAL_PIN = 0.0        # до этого времени ручной выбор сервера авто не трогает
+_CHECK_AT = 0.0          # когда стартовала последняя проверка трафика
+_STATE_GEN = 0           # растёт при смене сервера: старые сборки статуса отбрасываем
 _LATENCY = {}            # (провайдер, узел) -> {"ms": int|None, "at": float, "ok": bool}
 _PING_CURSOR = {}        # провайдер -> с какого узла начинать следующий проход
 
@@ -153,6 +168,53 @@ def log_throttled(key, message):
         message = f"{message} (повторов подавлено: {skipped})"
     log(message)
     return True
+
+
+def control_token_path():
+    return os.path.join(CONFIG_DIR, "bridge_token.txt")
+
+
+def load_control_token():
+    """Токен управления: env от GUI, иначе файл, иначе создаём новый.
+
+    Токен закрывает изменяющие запросы (/switch, /autoswitch, /stop, /check,
+    /diag). Читать статус и пинг можно без него — это нужно SELF-TEST и
+    внешним проверкам.
+    """
+    global _CONTROL_TOKEN
+    token = os.environ.get("BUNNY_CONTROL_TOKEN", "").strip()
+    if token:
+        _CONTROL_TOKEN = token
+        return token
+    path = control_token_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            token = f.read().strip()
+    except OSError:
+        token = ""
+    if token:
+        _CONTROL_TOKEN = token
+        return token
+    token = secrets.token_hex(24)
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(token + "\n")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError as e:
+        log(f"control token: не удалось сохранить ({e}); работает только env")
+    _CONTROL_TOKEN = token
+    return token
+
+
+def _token_ok(headers):
+    if not _CONTROL_TOKEN:
+        return False
+    supplied = headers.get("x-bridge-token", "") if headers else ""
+    return hmac.compare_digest(str(supplied), _CONTROL_TOKEN)
 
 
 def load_settings():
@@ -207,12 +269,53 @@ def _read_settings_for_save(attempts=6):
     return last_error
 
 
+_SETTINGS_MUTEX_NAME = "Local\\NuVpnPogodi.Settings"
+
+
+@contextmanager
+def settings_lock(timeout_ms=5000):
+    """Кросс-процессная блокировка settings.json (GUI и мост — один писатель).
+
+    Windows named mutex, общий с C#. Если создать/взять не удалось, отдаём
+    False: вызывающий решает, писать ли без блокировки.
+    """
+    if os.name != "nt":
+        yield True
+        return
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel32.CreateMutexW(None, False, _SETTINGS_MUTEX_NAME)
+    if not handle:
+        yield True
+        return
+    result = kernel32.WaitForSingleObject(handle, int(timeout_ms))
+    locked = result in (0, 0x80)  # WAIT_OBJECT_0 / WAIT_ABANDONED
+    try:
+        yield locked
+    finally:
+        if locked:
+            kernel32.ReleaseMutex(handle)
+        kernel32.CloseHandle(handle)
+
+
 def save_settings():
     """Сохраняет provider/current_server/autoswitch поверх свежего settings.json.
 
     Мост владеет только этими тремя полями; apps/env_apps/autostart пишет GUI,
     поэтому файл перечитывается прямо перед записью и чужие поля сохраняются.
     """
+    with settings_lock() as locked:
+        if not locked:
+            log("save settings skipped: settings.json занят другим процессом")
+            return
+        _save_settings_locked()
+
+
+def _save_settings_locked():
     data = _read_settings_for_save()
     if isinstance(data, Exception):
         log(f"save settings skipped: unreadable ({data})")
@@ -447,6 +550,22 @@ def _via_carrier(provider_key):
     return via
 
 
+def _carrier_key(via):
+    """Лучший узел носителя: текущий, иначе самый быстрый живой."""
+    keys = server_keys(via)
+    if not keys:
+        return None
+    with _lock:
+        current = _state["server"] if _state["provider"] == via else ""
+    if current in keys and not node_paused(via, current):
+        return current
+    alive = [key for key in keys if not node_paused(via, key)]
+    if not alive:
+        return None
+    return min(alive, key=lambda key: (latency_ms(via, key) is None,
+                                       latency_ms(via, key) or 0))
+
+
 def dial_upstream(provider_key, session, target_host, target_port, timeout):
     """Дозвон до прокси провайдера; если напрямую не выходит — через «носителя» (via).
 
@@ -486,8 +605,9 @@ def dial_upstream(provider_key, session, target_host, target_port, timeout):
     carrier_up = False
     carrier_key = None
     try:
-        carrier_keys = server_keys(via)
-        carrier_key = carrier_keys[0] if carrier_keys else None
+        carrier_key = _carrier_key(via)
+        if carrier_key is None:
+            raise RuntimeError(f"via {via}: нет живого узла носителя")
         carrier = get_session(via, carrier_key)
         if str(carrier.get("scheme") or "http").lower() == "https":
             raise RuntimeError("носитель должен быть HTTP-прокси")
@@ -597,7 +717,6 @@ def open_tunnel(target_host, target_port):
     """
     provider = current_provider()
     server = current_server()
-    started = time.time()
     port_note = port_error(provider, target_port, server)
     current_usable = port_note is None
     last = port_note or "unknown"
@@ -609,8 +728,6 @@ def open_tunnel(target_host, target_port):
                 upstream = dial_upstream(provider, session, target_host, target_port,
                                          timeout=upstream_timeout(provider))
                 note_node_result(provider, server, True)
-                record_latency(provider, server, True,
-                               int((time.time() - started) * 1000))
                 return upstream, server
             except Exception as e:
                 last = str(e)
@@ -638,13 +755,10 @@ def open_tunnel(target_host, target_port):
                 break
             attempted = True
             try:
-                t0 = time.time()
                 session = get_session(cand[0], cand[1], force=True)
                 upstream = dial_upstream(cand[0], session, target_host, target_port,
                                          timeout=upstream_timeout(cand[0]))
                 note_node_result(cand[0], cand[1], True)
-                record_latency(cand[0], cand[1], True,
-                               int((time.time() - t0) * 1000))
                 switch_target(cand[0], cand[1], reason="auto after failure")
                 return upstream, cand[1]
             except Exception as e:
@@ -662,34 +776,113 @@ def open_tunnel(target_host, target_port):
     raise RuntimeError(last)
 
 
-def probe_server(server, timeout=CHECK_TIMEOUT, force=False, provider_key=None):
-    """Проверка сервера: CONNECT к gstatic. Возвращает (ok, latency_ms, error)."""
+def probe_server(server, timeout=CHECK_TIMEOUT, force=False, provider_key=None,
+                 deep=False):
+    """Проверка сервера: CONNECT к gstatic или реальный HTTP(S) через прокси.
+
+    deep=True — это честная проверка «страница открывается», а не только
+    «TCP-туннель установлен». Её делает health-loop для текущего узла.
+    """
     provider = provider_key or current_provider()
     started = time.time()
     try:
         session = get_session(provider, server, force=force)
-        upstream = dial_upstream(provider, session,
-                                 CHECK_HOST, CHECK_PORT, timeout=timeout)
-        upstream.close()
+        if deep:
+            ok, detail = _deep_probe(provider, session, timeout)
+            if not ok:
+                raise RuntimeError(detail)
+            upstream = None
+        else:
+            upstream = dial_upstream(provider, session,
+                                     CHECK_HOST, CHECK_PORT, timeout=timeout)
+            upstream.close()
         latency = int((time.time() - started) * 1000)
         record_latency(provider, server, True, latency)
+        note_node_result(provider, server, True)
         return True, latency, ""
     except Exception as e:
         record_latency(provider, server, False)
+        note_node_result(provider, server, False)
         return False, None, f"{type(e).__name__}: {e}"
 
 
-def check_current():
+def _deep_probe(provider_key, session, timeout):
+    """Реальный HTTP(S)-запрос через узел тем же путём, что и трафик.
+
+    Важно: dial_upstream учитывает «носителя» (via), поэтому проверка не
+    считает Browsec мёртвым только потому, что до него нет прямого дозвона.
+    """
+    url = str(getattr(get_provider(provider_key), "health_url", "")
+              or DEEP_FALLBACK_URL)
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or "api.ipify.org"
+    secure = parts.scheme.lower() == "https"
+    port = parts.port or (443 if secure else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    upstream = None
+    try:
+        upstream = dial_upstream(provider_key, session, host, port,
+                                 timeout=min(timeout, DEEP_TIMEOUT))
+        if secure:
+            upstream = ssl.create_default_context().wrap_socket(
+                upstream, server_hostname=host)
+        request = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
+                   f"User-Agent: {bunny_api.USER_AGENT}\r\n"
+                   "Connection: close\r\n\r\n").encode()
+        upstream.sendall(request)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = upstream.recv(4096)
+            if not chunk:
+                break
+            head += chunk
+            if len(head) > 65536:
+                break
+    except Exception as e:
+        raise RuntimeError(f"deep {url}: {type(e).__name__}: {e}")
+    finally:
+        if upstream is not None:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+    line = head.split(b"\r\n", 1)[0].decode("latin1", "ignore")
+    parts_line = line.split(" ")
+    code = 0
+    if len(parts_line) >= 2:
+        try:
+            code = int(parts_line[1])
+        except ValueError:
+            code = 0
+    if not 200 <= code < 400:
+        raise RuntimeError(f"deep {url}: HTTP {code or '?'}")
+    return True, f"HTTP {code}"
+
+
+def check_current(quick=False):
+    global _STATE_GEN
     provider = current_provider()
     server = current_server()
-    ok, latency, error = probe_server(server, force=False, provider_key=provider)
-    if not ok:
+    # quick=True — быстрая проверка после ручного выбора: один заход с коротким
+    # таймаутом, без повторов. Полную проверку потом сделает health_loop.
+    timeout = 4 if quick else CHECK_TIMEOUT
+    ok, latency, error = probe_server(server, force=False, provider_key=provider,
+                                      deep=True, timeout=timeout)
+    if not ok and not quick:
         # возможно, сессия протухла — пробуем с новой
-        ok, latency, error = probe_server(server, force=True, provider_key=provider)
+        ok, latency, error = probe_server(server, force=True, provider_key=provider,
+                                          deep=True)
+    known_ping = latency_ms(provider, server) if ok else None
     with _lock:
         _state["last_check"] = int(time.time())
+        _state["traffic_ok"] = bool(ok)
+        _state["last_deep_check"] = int(time.time())
+        _state["deep_error"] = "" if ok else error
         if ok:
-            _state["latency_ms"] = latency
+            # Пинг показываем один и тот же — из реестра замеров, как в списке.
+            _state["latency_ms"] = known_ping
             _state["fails"] = 0
             _state["last_error"] = ""
         else:
@@ -698,17 +891,18 @@ def check_current():
             _state["latency_ms"] = None
         fails = _state["fails"]
         auto = _state["autoswitch"]
+        _STATE_GEN += 1
     if not ok:
         log(f"health {provider}:{server}: FAIL {error} (fails={fails})")
         note_node_result(provider, server, False)
-        if auto and fails >= FAILS_TO_SWITCH:
+        if auto and fails >= FAILS_TO_SWITCH and time.time() >= _MANUAL_PIN:
             tried = [(provider, server)]
             for _step in range(5):
                 cand, _notes = _next_usable_candidate(tried, CHECK_PORT)
                 if cand is None:
                     break
                 ok2, _latency2, error2 = probe_server(
-                    cand[1], provider_key=cand[0], force=True)
+                    cand[1], provider_key=cand[0], force=True, deep=True)
                 note_node_result(cand[0], cand[1], ok2)
                 log(f"health switch {provider}:{server} -> {cand[0]}:{cand[1]}: "
                     f"{ok2} {error2}")
@@ -735,6 +929,7 @@ def switch_server(server, reason=""):
 
 def switch_target(provider_key, server_key, reason=""):
     """Переключение провайдера и сервера."""
+    global _STATE_GEN, _MANUAL_PIN
     provider = _providers.get(provider_key)
     if provider is None or not provider.enabled:
         return False
@@ -752,6 +947,10 @@ def switch_target(provider_key, server_key, reason=""):
         _state["latency_ms"] = None
         _state["last_check"] = 0
         _state["last_error"] = ""
+        _state["traffic_ok"] = None
+        _state["last_deep_check"] = 0
+        _state["deep_error"] = ""
+        _STATE_GEN += 1
     try:
         provider.invalidate()
     except Exception:
@@ -760,8 +959,38 @@ def switch_target(provider_key, server_key, reason=""):
         return True
     note_node_result(provider_key, server_key, True)
     save_settings()
+    # Старый статус описывает прежний узел (host/port/пинг/сессию). Не патчим
+    # его наполовину — сбрасываем кэш, чтобы окно сразу получило свежий ответ.
+    with _CACHE_LOCK:
+        _CACHE["status"] = None
+        _CACHE["places"] = None
     log(f"switch to {provider_key}:{server_key} ({reason or 'manual'})")
+    if reason == "manual":
+        # Пять минут не отбираем выбор человека автоматическим переключением.
+        _MANUAL_PIN = time.time() + MANUAL_PIN_SEC
     return True
+
+
+def kick_check(quick=False):
+    """Проверить трафик фоном, не чаще одной проверки за 5 секунд.
+
+    Вызывается сразу после ручного выбора сервера, чтобы окно не ждало
+    25 секунд до следующего круга health_loop. Жёсткой блокировки нет:
+    зависшая проверка (медленный API) не должна останавливать следующие.
+    """
+    global _CHECK_AT
+    with _lock:
+        if time.time() - _CHECK_AT < 5:
+            return
+        _CHECK_AT = time.time()
+
+    def work():
+        try:
+            check_current(quick=quick)
+        except Exception as e:
+            log(f"health loop error: {type(e).__name__}: {e}")
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 def health_loop():
@@ -769,11 +998,59 @@ def health_loop():
         with _lock:
             if _state["stopping"]:
                 return
-        try:
-            check_current()
-        except Exception as e:
-            log(f"health loop error: {type(e).__name__}: {e}")
+        kick_check()
         time.sleep(CHECK_INTERVAL)
+
+
+_PROVIDER_ROWS = {}      # имя -> (время, список) — последний известный список узлов
+_PROVIDER_BUSY = set()   # провайдеры, у которых список обновляется сейчас
+_PROVIDER_FAIL = {}      # имя -> время, до которого не пробуем снова (каталог не отвечает)
+_PROVIDER_LOCK = threading.Lock()
+
+
+def provider_servers(name, provider, first_wait=2.0, ttl=20):
+    """Список узлов провайдера без ожидания сети.
+
+    Первый раз ждём не дольше first_wait; дальше отдаём прошлый список и
+    обновляем в фоне. Медленный каталог (Censor по 18 с) не держит окно.
+    Недоступный провайдер (AnonVPN) после ошибки отдыхает PROVIDER_FAIL_PAUSE,
+    иначе каждая пересборка списка платит его таймаут заново.
+    """
+    now = time.time()
+    with _PROVIDER_LOCK:
+        ts, pairs = _PROVIDER_ROWS.get(name, (0.0, None))
+        if pairs is not None and now - ts < ttl:
+            return pairs
+        if now < _PROVIDER_FAIL.get(name, 0.0):
+            return pairs or []
+        start = name not in _PROVIDER_BUSY
+        if start:
+            _PROVIDER_BUSY.add(name)
+    if not start:
+        return pairs or []
+
+    box = {}
+
+    def work():
+        try:
+            box["pairs"] = list(provider.servers())
+        except Exception as e:  # noqa: BLE001 - список просто останется прежним
+            log_throttled(("rows", name), f"{name}: список не получен: {type(e).__name__}: {e}")
+        finally:
+            with _PROVIDER_LOCK:
+                _PROVIDER_BUSY.discard(name)
+                if "pairs" in box:
+                    _PROVIDER_ROWS[name] = (time.time(), box["pairs"])
+                    _PROVIDER_FAIL.pop(name, None)
+                else:
+                    _PROVIDER_FAIL[name] = time.time() + PROVIDER_FAIL_PAUSE
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    if pairs is None:
+        thread.join(first_wait)
+        return box.get("pairs") or []
+    return pairs
 
 
 def server_rows():
@@ -784,14 +1061,26 @@ def server_rows():
         cur_server = _state["server"]
         latency = dict(_LATENCY)
     rows = []
+    # Списки провайдеров обновляются в фоне; здесь только готовые. Раньше
+    # server_rows звал provider.servers() напрямую и ждал самый медленный
+    # каталог (AnonVPN по таймауту) — статус собирался по 90 секунд.
     for name in order:
         provider = _providers.get(name)
-        if provider is None:
+        if provider is not None:
+            provider_servers(name, provider, first_wait=0.0)
+    deadline = time.time() + 0.15
+    while time.time() < deadline:
+        with _PROVIDER_LOCK:
+            waiting = [name for name in order
+                       if _PROVIDER_ROWS.get(name) is None and name in _PROVIDER_BUSY]
+        if not waiting:
+            break
+        time.sleep(0.01)
+    for name in order:
+        if _providers.get(name) is None:
             continue
-        try:
-            pairs = list(provider.servers())
-        except Exception:
-            continue
+        with _PROVIDER_LOCK:
+            pairs = list(_PROVIDER_ROWS.get(name, (0.0, None))[1] or [])
         for key, title in pairs:
             info = latency.get((name, key))
             measured = bool(info and info.get("ok") and info.get("ms") is not None)
@@ -896,7 +1185,10 @@ def place_rows(rows=None):
     rows = server_rows() if rows is None else rows
     groups = {}
     for row in rows:
-        place, short = _place_of(row["provider"], row["key"], row["title"])
+        try:
+            place, short = _place_of(row["provider"], row["key"], row["title"])
+        except Exception:
+            place, short = row["provider"], row.get("title", "")
         groups.setdefault((place, short), []).append(row)
 
     places = []
@@ -904,7 +1196,11 @@ def place_rows(rows=None):
         nodes = []
         clusters = {}
         for index, row in enumerate(group):
-            host, port = _node_address(_providers.get(row["provider"]), row["key"])
+            try:
+                host, port = _node_address(_providers.get(row["provider"]), row["key"])
+            except Exception:
+                # Мёртвый провайдер не должен валить весь список мест.
+                host, port = None, None
             address = (host, port) if host else None
             nodes.append({"row": row, "host": host, "port": port, "address": address})
             if address is not None:
@@ -1011,7 +1307,11 @@ def _catalog_ping(provider_key, server_key):
         return None
 
 
-def places_payload():
+def places_payload(wait=1.0):
+    return _cached_build("places", _places_build, wait)
+
+
+def _places_build():
     places = place_rows()
     current = next((row["place"] for row in places if row["current"]), None)
     with _lock:
@@ -1163,18 +1463,88 @@ def ping_loop():
 
 # ---------------------------------------------------------------- http control
 
-def status_payload():
+_CACHE_LOCK = threading.Lock()
+_CACHE = {"status": None, "places": None}
+_CACHE_BUSY = {"status": False, "places": False}
+
+
+def _cached_build(name, builder, timeout):
+    """Отдаём последний удачный ответ, не дожидаясь загрузки каталогов.
+
+    Список серверов строится через каталоги провайдеров: когда те тормозят
+    или отдают 503, сборка тянется десятки секунд. Окну нужен ответ быстро,
+    поэтому первое построение ждём целиком, а дальше обновляем в фоне —
+    и только одной сборкой за раз, чтобы не плодить потоки.
+    """
+    with _CACHE_LOCK:
+        old = _CACHE.get(name)
+        owned = not _CACHE_BUSY.get(name)
+        if owned:
+            _CACHE_BUSY[name] = True
+    generation = _STATE_GEN
+
+    def work():
+        started = time.time()
+        try:
+            data = builder()
+            spent = time.time() - started
+            if spent > 5:
+                log(f"cache {name}: собиралось {spent:.0f} с")
+            # Пока собирали, сервер могли переключить — такой ответ уже старый.
+            # Но если готового ответа ещё нет, берём и старый: пустота хуже.
+            with _CACHE_LOCK:
+                empty = _CACHE.get(name) is None
+            if generation == _STATE_GEN or empty:
+                with _CACHE_LOCK:
+                    _CACHE[name] = data
+        except Exception as e:  # noqa: BLE001 - старый ответ всё равно лучше пустоты
+            log(f"cache {name}: ошибка {type(e).__name__}: {e}")
+        finally:
+            with _CACHE_LOCK:
+                _CACHE_BUSY[name] = False
+
+    if not owned:
+        # Кто-то уже строит — не запускаем вторую сборку, а ждём готового.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with _CACHE_LOCK:
+                if _CACHE.get(name) is not None:
+                    return _CACHE[name]
+            time.sleep(0.1)
+        with _CACHE_LOCK:
+            return _CACHE.get(name) or {"ok": True, "pending": True}
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    if old is not None:
+        # Прошлый ответ уже есть — отдаём его сразу, обновление идёт в фоне
+        # (stale-while-revalidate). Ждём сборку только на пустом кэше.
+        return old
+    thread.join(timeout)
+    with _CACHE_LOCK:
+        return _CACHE.get(name) or {"ok": True, "pending": True}
+
+
+def status_payload(wait=0.0):
+    return _cached_build("status", _status_build, wait)
+
+
+def _status_build():
     with _lock:
         provider = _state["provider"]
         server = _state["server"]
         auto = _state["autoswitch"]
-        latency = _state["latency_ms"]
         last_check = _state["last_check"]
         fails = _state["fails"]
         error = _state["last_error"]
         started = _state["started_at"]
         last_activity = _state["last_activity"]
         active_conns = _state["active_conns"]
+        traffic_ok = _state["traffic_ok"]
+        last_deep_check = _state["last_deep_check"]
+        deep_error = _state["deep_error"]
+    # Пинг — тот же реестр замеров, что и в списке серверов (одно число).
+    latency = latency_ms(provider, server)
     current = _providers.get(provider)
     title = current.title if current is not None else provider
     session = None
@@ -1202,16 +1572,22 @@ def status_payload():
     providers_list = []
     candidates = []
     node_source = None
+    # Только из памяти: сборка статуса не должна ждать каталоги провайдеров.
     if current is not None and hasattr(current, "entry"):
         try:
-            item = current.entry(server)
-            if item:
-                node_source = item.get("source")
+            item = current.entry(server, cached_only=True)
+        except TypeError:
+            item = None
         except Exception:
-            node_source = None
+            item = None
+        if item:
+            node_source = item.get("source")
     if current is not None and hasattr(current, "candidates"):
         try:
-            candidates = current.candidates(limit=3, exclude={server})
+            candidates = current.candidates(limit=3, exclude={server},
+                                            cached_only=True)
+        except TypeError:
+            candidates = []
         except Exception:
             candidates = []
     for row in servers:
@@ -1253,6 +1629,9 @@ def status_payload():
         "latency_ms": latency,
         "last_check": last_check,
         "fails": fails,
+        "traffic_ok": traffic_ok,
+        "last_deep_check": last_deep_check,
+        "deep_error": deep_error,
         "autoswitch": auto,
         "last_error": error,
         "uptime": int(time.time()) - started,
@@ -1278,18 +1657,33 @@ def respond_text(client, text, code="200 OK"):
     client.sendall(head + body)
 
 
-def handle_control(client, line):
-    """Обрабатывает служебные пути. Возвращает True, если запрос обслужен."""
+def handle_control(client, line, headers=None):
+    """Обрабатывает служебные пути. Возвращает True, если запрос обслужен.
+
+    Изменяющие и дорогие запросы требуют X-Bridge-Token. Пинг и чтение
+    статуса оставлены открытыми для SELF-TEST и внешних проверок.
+    """
     path = line.split(" ")[1] if len(line.split(" ")) > 1 else ""
     if not path.startswith("/bunny-bridge"):
         return False
+
+    protected = ("/bunny-bridge-switch", "/bunny-bridge-autoswitch",
+                 "/bunny-bridge-stop", "/bunny-bridge-check",
+                 "/bunny-bridge-diag")
+    if path.startswith(protected) and not _token_ok(headers):
+        log_throttled(("control-auth", path[:40]),
+                      f"control: отклонён запрос без токена ({path[:80]})")
+        respond_text(client, "bridge: forbidden", "403 Forbidden")
+        return True
 
     if path.startswith("/bunny-bridge-ping"):
         respond_text(client, f"OK {VERSION}")
         return True
 
     if path.startswith("/bunny-bridge-status"):
-        respond_json(client, status_payload())
+        # После сброса кэша (переключение сервера) ждём сборку не дольше 1 с:
+        # список теперь собирается из готовых данных и укладывается в доли секунды.
+        respond_json(client, status_payload(1.0))
         return True
 
     if path.startswith("/bunny-bridge-servers"):
@@ -1301,7 +1695,7 @@ def handle_control(client, line):
         return True
 
     if path.startswith("/bunny-bridge-places"):
-        respond_json(client, places_payload())
+        respond_json(client, places_payload(1.0))
         return True
 
     if path.startswith("/bunny-bridge-diag"):
@@ -1327,6 +1721,8 @@ def handle_control(client, line):
             ok = bool(keys) and switch_target(wanted, keys[0], reason="manual")
         else:
             ok = switch_server(wanted, reason="manual")
+        if ok:
+            kick_check(quick=True)  # сразу и быстро проверяем новый узел
         respond_json(client, {"ok": ok, "provider": current_provider(),
                               "server": current_server()},
                      "200 OK" if ok else "400 Bad Request")
@@ -1347,7 +1743,7 @@ def handle_control(client, line):
 
     if path.startswith("/bunny-bridge-check"):
         ok = check_current()
-        respond_json(client, {"ok": ok, "status": status_payload()})
+        respond_json(client, {"ok": ok, "status": status_payload(4.0)})
         return True
 
     if path.startswith("/bunny-bridge-stop"):
@@ -1390,9 +1786,32 @@ def pump(source, destination, deadline=None):
 
 
 def handle_client(client):
-    if not _conn_slots.acquire(blocking=False):
+    # Служебные пути (/bunny-bridge-*) обслуживаем первыми: окно не должно
+    # получать 503 только потому, что ProxyBridge занял все слоты трафиком.
+    control = False
+    try:
+        client.settimeout(120)
+        first = client.recv(65536)
+        if not first:
+            return
+        line = first.split(b"\r\n", 1)[0].decode("latin1", "ignore")
+        parts = line.split(" ")
+        path = parts[1] if len(parts) > 1 else ""
+        control = path.startswith("/bunny-bridge")
+    except OSError:
+        try:
+            client.close()
+        except OSError:
+            pass
+        return
+
+    slot = False
+    if not control:
+        slot = _conn_slots.acquire(blocking=False)
+    if not control and not slot:
         # Потолок одновременных соединений: лишние не обслуживаем и сразу
-        # закрываем, чтобы потоки не росли бесконечно.
+        # закрываем, чтобы потоки не росли бесконечно. Служебные запросы
+        # окна (/bunny-bridge-*) в этот счёт не входят.
         log_throttled(("conn-limit",),
                       f"too many connections (limit {MAX_CONNS}), 503")
         try:
@@ -1408,13 +1827,14 @@ def handle_client(client):
                 pass
         return
     try:
-        client.settimeout(120)
-        first = client.recv(65536)
-        if not first:
-            return
-        line = first.split(b"\r\n", 1)[0].decode("latin1", "ignore")
+        headers = {}
+        for raw in first.split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]:
+            if b":" in raw:
+                key, _, value = raw.partition(b":")
+                headers[key.decode("latin1", "ignore").strip().lower()] = \
+                    value.decode("latin1", "ignore").strip()
 
-        if handle_control(client, line):
+        if handle_control(client, line, headers):
             return
 
         # Не держим таймаут на время туннеля: длинные стримы LLM могут идти
@@ -1481,11 +1901,25 @@ def handle_client(client):
             return
         try:
             kept = [l for l in lines[1:] if not l.lower().startswith(
-                (b"proxy-authorization", b"proxy-connection"))]
+                (b"proxy-authorization", b"proxy-connection", b"expect:"))]
             forwarded = b"\r\n".join([lines[0]] + kept) + b"\r\nConnection: close\r\n\r\n"
             upstream.settimeout(TUNNEL_IDLE_SEC)
             client.settimeout(TUNNEL_IDLE_SEC)
             upstream.sendall(forwarded + body)
+            # Тело запроса может не поместиться в первый recv (например, POST
+            # на обычный http://). Досылаем остаток по Content-Length; chunked
+            # в HTTP-прокси не поддерживаем — HTTPS идёт через CONNECT.
+            try:
+                length = int(headers.get("content-length", "0") or 0)
+            except (TypeError, ValueError):
+                length = 0
+            remaining = max(0, length - len(body))
+            while remaining > 0:
+                chunk = client.recv(min(65536, remaining))
+                if not chunk:
+                    break
+                upstream.sendall(chunk)
+                remaining -= len(chunk)
             pump(upstream, client, time.monotonic() + TUNNEL_MAX_SEC)
         finally:
             # Обычный HTTP-путь тоже обязан закрыть апстрим: иначе сокет
@@ -1501,13 +1935,15 @@ def handle_client(client):
             client.close()
         except OSError:
             pass
-        _conn_slots.release()
+        if slot:
+            _conn_slots.release()
 
 
 def is_our_bridge(timeout=1.5):
     try:
         s = socket.create_connection(LISTEN, timeout=timeout)
-        s.sendall(b"GET http://bridge/bunny-bridge-ping HTTP/1.0\r\n\r\n")
+        s.sendall(b"GET /bunny-bridge-ping HTTP/1.0\r\n"
+                  b"Host: 127.0.0.1\r\n\r\n")
         data = s.recv(512)
         s.close()
         return b"OK " + VERSION.encode() in data
@@ -1543,13 +1979,12 @@ def main(argv=None):
     os.makedirs(CONFIG_DIR, exist_ok=True)
     os.makedirs(LOGS_DIR, exist_ok=True)
     _INSTALL_ID = bunny_api.get_install_id(INSTALL_ID)
+    load_control_token()
     load_settings()
 
     if is_our_bridge():
         print("bridge already running")
         return 0
-
-    autoconnect_best()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -1561,8 +1996,12 @@ def main(argv=None):
     server.listen(64)
     log(f"LISTEN {LISTEN[0]}:{LISTEN[1]} {VERSION} pid={os.getpid()} "
         f"provider={current_provider()} server={current_server()} "
-        f"install_id={'есть' if _INSTALL_ID else 'нет'}")
+        f"install_id={'есть' if _INSTALL_ID else 'нет'} "
+        f"control_token={'есть' if _CONTROL_TOKEN else 'нет'}")
 
+    # Автоподбор не должен задерживать открытие порта: GUI видит пинг сразу,
+    # а лучший узел выбирается в фоне.
+    threading.Thread(target=autoconnect_best, daemon=True).start()
     threading.Thread(target=health_loop, daemon=True).start()
     threading.Thread(target=ping_loop, daemon=True).start()
 

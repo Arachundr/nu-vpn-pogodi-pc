@@ -7,6 +7,7 @@ using System.Drawing.Text;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -23,30 +24,28 @@ namespace BunnySwitch
         {
             try { Console.OutputEncoding = new UTF8Encoding(false); }
             catch { }
-            string[] args = Environment.GetCommandLineArgs();
-            bool retried = Array.IndexOf(args, "--elevated-retry") >= 0;
-            bool noElevate = Environment.GetEnvironmentVariable("BUNNY_NO_ELEVATE") == "1";
-
-            if (!noElevate && !retried && (!IsElevated() || !CanWriteProfileDir()))
-            {
-                try
-                {
-                    ProcessStartInfo info = new ProcessStartInfo(Application.ExecutablePath);
-                    info.UseShellExecute = true;
-                    info.Verb = "runas";
-                    info.Arguments = "--elevated-retry --tray";
-                    Process.Start(info);
-                }
-                catch { }
-                return;
-            }
 
             bool singleInstance;
-            // Тестовый экземпляр живёт рядом с боевым: свой мьютекс, свой порт.
+            // Обычный экземпляр живёт в сеансе пользователя. Пробуем прежнее
+            // Global-имя (чтобы новая версия увидела уже запущенную старую),
+            // а без прав на Global откатываемся к Local.
             string mutexName = Environment.GetEnvironmentVariable("BUNNY_TEST_INSTANCE") == "1"
-                ? @"Global\NuVpnPogodi.SingleInstance.Test"
+                ? @"Local\NuVpnPogodi.SingleInstance.Test"
                 : @"Global\NuVpnPogodi.SingleInstance";
-            using (Mutex instanceLock = new Mutex(true, mutexName, out singleInstance))
+            Mutex instanceLock;
+            try
+            {
+                instanceLock = new Mutex(true, mutexName, out singleInstance);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                instanceLock = new Mutex(true,
+                    Environment.GetEnvironmentVariable("BUNNY_TEST_INSTANCE") == "1"
+                        ? @"Local\NuVpnPogodi.SingleInstance.Test"
+                        : @"Local\NuVpnPogodi.SingleInstance",
+                    out singleInstance);
+            }
+            using (instanceLock)
             {
                 if (!singleInstance)
                 {
@@ -263,6 +262,30 @@ namespace BunnySwitch
             {
                 using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
                     return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>Запускает действие с повышением прав (UAC) и ждёт его.
+        /// Нужно только для установки ProxyBridge, запуска службы и задачи
+        /// автозапуска; сам GUI работает от обычного пользователя.</summary>
+        internal static bool RunElevated(string file, string arguments, int timeoutMs)
+        {
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo(file, arguments);
+                info.UseShellExecute = true;
+                info.Verb = "runas";
+                info.WindowStyle = ProcessWindowStyle.Hidden;
+                using (Process process = Process.Start(info))
+                {
+                    if (process == null)
+                        return false;
+                    return process.WaitForExit(timeoutMs);
+                }
             }
             catch
             {
@@ -710,6 +733,8 @@ namespace BunnySwitch
         public string PingText = "";
         public Color PingColor = Theme.Secondary;
         private bool hover;
+        private Font pingFont;
+        private float pingFontScale = -1f;
 
         public ServerRow()
         {
@@ -772,10 +797,36 @@ namespace BunnySwitch
             {
                 Rectangle pingRect = new Rectangle(Width - S(8) - S(64), 0,
                     S(64), Height);
-                TextRenderer.DrawText(g, PingText, F(12.5f), pingRect, PingColor,
+                TextRenderer.DrawText(g, PingText, PingFont(), pingRect, PingColor,
                     TextFormatFlags.Right | TextFormatFlags.VerticalCenter
                     | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
             }
+        }
+
+        /// <summary>Шрифт пинга живёт вместе со строкой: TextRenderer кэширует
+        /// GDI-шрифт, и временный Font может быть уничтожен сборщиком мусора
+        /// между отрисовками (отсюда ArgumentException в GetHeight).</summary>
+        private Font PingFont()
+        {
+            if (pingFont == null || Math.Abs(pingFontScale - UiScale) > 0.001f)
+            {
+                if (pingFont != null)
+                    pingFont.Dispose();
+                pingFont = new Font(Theme.FontFamily("nunito"), 12.5f * UiScale,
+                    FontStyle.Regular, GraphicsUnit.Pixel);
+                pingFontScale = UiScale;
+            }
+            return pingFont;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && pingFont != null)
+            {
+                pingFont.Dispose();
+                pingFont = null;
+            }
+            base.Dispose(disposing);
         }
 
         private Font F(float px)
@@ -989,6 +1040,7 @@ namespace BunnySwitch
     internal sealed class MainForm : Form
     {
         private const string AppName = "NuVpnPogodi";
+        private const string AppVersion = "4.4";
         private const string ProfileName = "NuVpnPogodi";
         private const string TaskName = "NuVpnPogodi";
         private const string LegacyTaskName = "BunnySwitch";
@@ -1000,6 +1052,9 @@ namespace BunnySwitch
         private readonly string bridgeScript;
         private readonly string guiLog;
         private readonly int port;
+        private readonly string controlToken;
+        private static readonly Mutex SettingsMutex =
+            new Mutex(false, @"Local\NuVpnPogodi.Settings");
 
         private readonly bool noProxyBridge;
         private readonly bool trayMode;
@@ -1128,6 +1183,7 @@ namespace BunnySwitch
             bridgeScript = Path.Combine(baseDir, "bridge", "bunny_bridge.py");
             guiLog = Path.Combine(logsDir, "gui.log");
             port = ParsePort();
+            controlToken = EnsureControlToken();
             noProxyBridge = Environment.GetEnvironmentVariable("BUNNY_NO_PROXYBRIDGE") == "1";
             bool hasShow = Array.IndexOf(Environment.GetCommandLineArgs(), "--show") >= 0;
             iconBlue = MakeIcon(Color.FromArgb(0, 114, 206));
@@ -1182,6 +1238,33 @@ namespace BunnySwitch
             }
             catch { }
             return 8899;
+        }
+
+        private string EnsureControlToken()
+        {
+            string path = Path.Combine(configDir, "bridge_token.txt");
+            try
+            {
+                if (File.Exists(path))
+                {
+                    string saved = File.ReadAllText(path, Encoding.UTF8).Trim();
+                    if (saved.Length >= 16)
+                        return saved;
+                }
+            }
+            catch { }
+
+            byte[] bytes = new byte[24];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+                rng.GetBytes(bytes);
+            string token = BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+            try
+            {
+                Directory.CreateDirectory(configDir);
+                File.WriteAllText(path, token + "\r\n", new UTF8Encoding(false));
+            }
+            catch { }
+            return token;
         }
 
         // ------------------------------------------------------------ UI
@@ -1294,7 +1377,7 @@ namespace BunnySwitch
             btnDiag.Click += OnCheckTelegram;
             pnlSide.Controls.Add(btnDiag);
 
-            lblVersion.Text = "v4 · заяц на посту";
+            lblVersion.Text = "v" + AppVersion + " · заяц на посту";
             lblVersion.ForeColor = Theme.Secondary;
             pnlSide.Controls.Add(lblVersion);
 
@@ -1305,6 +1388,14 @@ namespace BunnySwitch
 
             // Пересчёт всей геометрии при изменении размера окна.
             Resize += delegate { LayoutAll(); };
+            // Перенос между мониторами с разным DPI: пересчитываем масштаб.
+            DpiChanged += delegate(object sender, DpiChangedEventArgs e)
+            {
+                if (testScale)
+                    return;
+                scale = e.DeviceDpiNew / 96f;
+                ApplyScale();
+            };
 
             BuildServersCard();
             BuildAppsCard();
@@ -1320,7 +1411,7 @@ namespace BunnySwitch
             tips.SetToolTip(btnLaunch, "Запустить выбранную программу из списка (работает для [env]-записей).");
             tips.SetToolTip(btnAdd, "Добавить .exe или скрипт в список приложений через прокси.");
             tips.SetToolTip(btnRemove, "Убрать выбранную программу из списка.");
-            tips.SetToolTip(btnReconnect, "Переподключить мост к выбранному серверу.");
+            tips.SetToolTip(btnReconnect, "Полностью остановить и запустить мост заново. Окно закрывать не нужно.");
             tips.SetToolTip(chkBrowserCache, "Разрешить брать сессию из кэша браузера, если API Bunny недоступно.");
 
             // Заячья жизнь: моргает, шевелит ушами и прыгает после «погладить».
@@ -1387,8 +1478,11 @@ namespace BunnySwitch
 
             lblHint.ForeColor = Theme.Muted;
             lblHint.BackColor = Theme.Card;
-            lblHint.Text = ".exe — перехват по имени процесса; .py/.cmd/.bat — через переменные "
-                + "окружения (без перехвата). «Запустить» — для записей [env].";
+            lblHint.AutoEllipsis = true;
+            lblHint.Text = ".exe — перехват по имени; .py/.cmd/.bat — через HTTP_PROXY, без перехвата.";
+            tips.SetToolTip(lblHint,
+                ".exe — перехват по имени процесса. .py/.cmd/.bat — через переменные "
+                + "окружения HTTP_PROXY/HTTPS_PROXY, без перехвата. «Запустить» — для записей [env].");
             grpApps.Controls.Add(lblHint);
         }
 
@@ -1700,8 +1794,6 @@ namespace BunnySwitch
                 best = F(chosen, FontStyle.Regular);
 
             bool log = serverFontWidth != available || serverFontSize != chosen || serverFont == null;
-            if (serverFont != null)
-                serverFont.Dispose();
             serverFont = best;
             serverFontWidth = available;
             serverFontSize = chosen;
@@ -1710,6 +1802,9 @@ namespace BunnySwitch
                 row.Font = serverFont;
                 row.Invalidate();
             }
+            // Старый Font не удаляем: строки и очередь перерисовки могут ещё
+            // держать на него ссылку (на этом падало 888 раз). Шрифтов за
+            // сессию единицы, утечка ничтожна — надёжность важнее.
 
             if (log)
             {
@@ -1789,7 +1884,7 @@ namespace BunnySwitch
                 listTop = S(56);
             }
 
-            int hintH = S(30);
+            int hintH = S(44);
             int itemH = S(36);
             int avail = Math.Max(itemH, h - listTop - hintH - S(12));
             int rows = Math.Max(1, avail / itemH);
@@ -2079,6 +2174,8 @@ namespace BunnySwitch
         {
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Открыть", null, delegate { ShowFromTray(); });
+            menu.Items.Add("Перезапустить мост", null,
+                delegate { OnReconnect(null, EventArgs.Empty); });
             menu.Items.Add("Переключить сервер", null,
                 delegate { SwitchTo(NextServer(currentProvider + ":" + currentServer)); });
             menu.Items.Add(new ToolStripSeparator());
@@ -2229,6 +2326,36 @@ namespace BunnySwitch
 
         private void SaveSettings()
         {
+            bool held = false;
+            bool lockBroken = false;
+            try
+            {
+                held = SettingsMutex.WaitOne(5000);
+            }
+            catch
+            {
+                lockBroken = true;
+            }
+            if (!held && !lockBroken)
+            {
+                Log("Настройки не сохранены: settings.json занят другим процессом");
+                return;
+            }
+            try
+            {
+                SaveSettingsUnlocked();
+            }
+            finally
+            {
+                if (held)
+                {
+                    try { SettingsMutex.ReleaseMutex(); } catch { }
+                }
+            }
+        }
+
+        private void SaveSettingsUnlocked()
+        {
             // GUI владеет только apps / env_apps / autostart / allow_browser_cache.
             // Остальное (provider, current_server, autoswitch, failover, providers)
             // может менять мост, поэтому перед записью перечитываем файл и поверх
@@ -2373,7 +2500,18 @@ namespace BunnySwitch
                     Log("ProxyBridge: " + proxyDir);
                 }
 
-                if (!BridgePing())
+                bool needBridge = !BridgePing();
+                if (!needBridge && !BridgeProtocolCurrent())
+                {
+                    // Осиротевший мост от прошлой версии: перезапускаем, иначе
+                    // новый GUI не получит traffic_ok и не сможет управлять им.
+                    Log("Мост старой версии — перезапускаю под 4.3");
+                    try { HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-stop", 3000); }
+                    catch { }
+                    Thread.Sleep(700);
+                    needBridge = true;
+                }
+                if (needBridge)
                 {
                     SetStatus("Запуск моста…", Theme.Muted);
                     StartBridge();
@@ -2506,8 +2644,9 @@ namespace BunnySwitch
                 Log("Тихая установка ProxyBridge в " + target);
 
                 ProcessStartInfo info = new ProcessStartInfo(setup, "/S /D=\"" + target + "\"");
-                info.UseShellExecute = false;
-                info.CreateNoWindow = true;
+                info.UseShellExecute = true;
+                info.Verb = "runas";
+                info.WindowStyle = ProcessWindowStyle.Hidden;
                 Process process = Process.Start(info);
                 if (process != null)
                     process.WaitForExit(180000);
@@ -2517,6 +2656,9 @@ namespace BunnySwitch
                     if (File.Exists(Path.Combine(target, "ProxyBridge.exe")))
                     {
                         Thread.Sleep(1500);
+                        // Метка: эту установку сделали мы. Удалятор не должен
+                        // трогать чужой ProxyBridge, если метки нет.
+                        Program.WriteTextSafe(Path.Combine(configDir, "proxybridge_owned.txt"), "1\r\n");
                         return target;
                     }
                     Thread.Sleep(1000);
@@ -2562,7 +2704,10 @@ namespace BunnySwitch
         {
             if (ServiceRunning())
                 return;
-            RunHidden(SystemExe("sc.exe"), "start ProxyBridgeSvc", 30000);
+            if (Program.IsElevated())
+                RunHidden(SystemExe("sc.exe"), "start ProxyBridgeSvc", 30000);
+            else if (!Program.RunElevated(SystemExe("sc.exe"), "start ProxyBridgeSvc", 30000))
+                Log("Запуск ProxyBridgeSvc отклонён (нужны права администратора)");
             for (int i = 0; i < 15; i++)
             {
                 if (ServiceRunning())
@@ -2913,6 +3058,7 @@ namespace BunnySwitch
                 info.UseShellExecute = false;
                 info.CreateNoWindow = true;
                 info.EnvironmentVariables["BUNNY_BRIDGE_PORT"] = port.ToString();
+                info.EnvironmentVariables["BUNNY_CONTROL_TOKEN"] = controlToken;
                 bridgeProcess = Process.Start(info);
                 Log("Мост запущен: " + file);
             }
@@ -2922,27 +3068,162 @@ namespace BunnySwitch
             }
         }
 
+        private readonly object restartGate = new object();
+        private bool restartingBridge;
+
+        /// <summary>Полный перезапуск моста: остановить, дождаться свободного порта, запустить заново.
+        /// Пока идёт перезапуск, повторные нажатия игнорируются.</summary>
+        private bool RestartBridgeNow(string reason)
+        {
+            lock (restartGate)
+            {
+                if (restartingBridge)
+                    return false;
+                restartingBridge = true;
+            }
+            try
+            {
+                Log("Перезапуск моста: " + reason);
+                StopBridgeNow();
+                StartBridge();
+                bool ok = WaitBridge(30);
+                bridgeFailCount = 0;
+                bridgeHealAttempts = 0;
+                bridgeNeedsManual = false;
+                lastBridgeHealUtc = DateTime.UtcNow;
+                Log(ok ? "Мост перезапущен" : "Мост не поднялся после перезапуска");
+                return ok;
+            }
+            finally
+            {
+                lock (restartGate)
+                    restartingBridge = false;
+            }
+        }
+
+        /// <summary>Остановить мост: попросить выйти, убить свой процесс, снять зависший
+        /// слушатель нашего порта (только python/bunny_runner — чужое не трогаем).</summary>
+        private void StopBridgeNow()
+        {
+            try { HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-stop", 1500); } catch { }
+            try
+            {
+                if (bridgeProcess != null && !bridgeProcess.HasExited)
+                {
+                    if (!bridgeProcess.WaitForExit(3000))
+                    {
+                        bridgeProcess.Kill();
+                        bridgeProcess.WaitForExit(3000);
+                    }
+                }
+            }
+            catch { }
+            // Ждём, пока порт освободится. Смотрим именно «кто слушает»:
+            // зависший слушатель может не отвечать на подключение вовсе,
+            // но порт держит, и новый мост из-за этого не поднимется.
+            for (int i = 0; i < 20 && PortPids().Count > 0; i++)
+                Thread.Sleep(250);
+            if (PortPids().Count > 0)
+            {
+                Log("Порт " + port + " занят, снимаю зависший слушатель");
+                KillPortOwners();
+                for (int i = 0; i < 12 && PortPids().Count > 0; i++)
+                    Thread.Sleep(250);
+            }
+        }
+
+        /// <summary>Процессы, слушающие наш порт (по netstat).</summary>
+        private List<int> PortPids()
+        {
+            List<int> pids = new List<int>();
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo("netstat.exe", "-ano -p tcp");
+                info.UseShellExecute = false;
+                info.CreateNoWindow = true;
+                info.RedirectStandardOutput = true;
+                string text;
+                using (Process netstat = Process.Start(info))
+                {
+                    text = netstat.StandardOutput.ReadToEnd();
+                    netstat.WaitForExit(4000);
+                }
+                string needle = "127.0.0.1:" + port + " ";
+                foreach (string raw in text.Split('\n'))
+                {
+                    string line = raw.Trim();
+                    if (!line.Contains(needle) || !line.Contains("LISTENING"))
+                        continue;
+                    string[] parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                    int pid;
+                    if (parts.Length >= 5 && int.TryParse(parts[parts.Length - 1], out pid)
+                        && !pids.Contains(pid))
+                        pids.Add(pid);
+                }
+            }
+            catch { }
+            return pids;
+        }
+
+        // shortcut: разбираем вывод netstat вместо Win32 API; если появится
+        // System.Management — заменить на поиск процесса по владельцу порта.
+        private void KillPortOwners()
+        {
+            foreach (int pid in PortPids())
+            {
+                try
+                {
+                    using (Process stale = Process.GetProcessById(pid))
+                    {
+                        string path = "";
+                        try { path = stale.MainModule.FileName; } catch { }
+                        if (path.IndexOf("bunny_runner", StringComparison.OrdinalIgnoreCase) < 0
+                            && path.IndexOf("python", StringComparison.OrdinalIgnoreCase) < 0)
+                            continue; // чужой процесс на нашем порту не убиваем
+                        Log("Снимаю зависший мост pid=" + pid);
+                        stale.Kill();
+                        stale.WaitForExit(3000);
+                    }
+                }
+                catch { }
+            }
+        }
+
         private bool WaitBridge(int seconds)
         {
             for (int i = 0; i < seconds * 2; i++)
             {
-                if (BridgePing())
+                if (BridgePing(700))
                     return true;
                 Thread.Sleep(500);
             }
             return false;
         }
 
-        private bool BridgePing()
+        private bool BridgePing(int timeoutMs = 1500)
         {
             try
             {
-                return HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-ping", 1500)
+                return HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-ping", timeoutMs)
                     .IndexOf("OK BunnySwitch bridge", StringComparison.Ordinal) >= 0;
             }
             catch
             {
                 return false;
+            }
+        }
+
+        private bool BridgeProtocolCurrent()
+        {
+            try
+            {
+                return HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-status", 4000)
+                    .IndexOf("\"traffic_ok\"", StringComparison.Ordinal) >= 0;
+            }
+            catch
+            {
+                // Не смогли прочитать — не трогаем живой мост.
+                return true;
             }
         }
 
@@ -2953,6 +3234,8 @@ namespace BunnySwitch
             request.KeepAlive = false;
             request.Timeout = timeoutMs;
             request.ReadWriteTimeout = timeoutMs;
+            if (!string.IsNullOrEmpty(controlToken))
+                request.Headers["X-Bridge-Token"] = controlToken;
             using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
             using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
                 return reader.ReadToEnd();
@@ -2986,6 +3269,8 @@ namespace BunnySwitch
                 try
                 {
                     Dictionary<string, object> data = BridgeStatus();
+                    if (data.ContainsKey("pending"))
+                        return; // мост ещё собирает первый ответ — подождём
                     Dictionary<string, object> places = null;
                     try { places = BridgePlaces(); }
                     catch { }
@@ -2998,6 +3283,21 @@ namespace BunnySwitch
                 }
                 catch (Exception e)
                 {
+                    // Список серверов тянется из каталогов провайдеров и иногда идёт
+                    // дольше 15 с. Это не значит, что мост мёртв, поэтому сначала
+                    // дёргаем лёгкий ping: живой мост не перезапускаем и не пугаем.
+                    if (BridgePing())
+                    {
+                        // Данные не пришли вовремя, но мост жив: оставляем на экране
+                        // прошлое состояние (обычно «Подключено») и не пугаем зря.
+                        bridgeFailCount = 0;
+                        if (shownErrors < 3)
+                        {
+                            Log("Статус не пришёл вовремя, мост жив: " + e.Message);
+                            shownErrors++;
+                        }
+                        return;
+                    }
                     bridgeFailCount++;
                     if (bridgeFailCount >= 2)
                     {
@@ -3101,6 +3401,8 @@ namespace BunnySwitch
         {
             if (exiting)
                 return;
+            if (reconnecting)
+                return; // идёт ручной перезапуск — не мешаем
             if (bridgeHealAttempts >= HealMaxAttempts)
             {
                 if (!bridgeNeedsManual)
@@ -3140,11 +3442,7 @@ namespace BunnySwitch
 
             try
             {
-                if (bridgeProcess != null && !bridgeProcess.HasExited)
-                {
-                    bridgeProcess.Kill();
-                    bridgeProcess.WaitForExit(2000);
-                }
+                StopBridgeNow();
             }
             catch { }
 
@@ -3232,13 +3530,29 @@ namespace BunnySwitch
             string source = Convert.ToString(data["source"]);
             object latencyRaw = data["latency_ms"];
             object expiresRaw = data["expires_in"];
+            object trafficRaw = data.ContainsKey("traffic_ok") ? data["traffic_ok"] : null;
+            bool? trafficOk = null;
+            if (trafficRaw != null)
+            {
+                try { trafficOk = Convert.ToBoolean(trafficRaw); }
+                catch { trafficOk = null; }
+            }
+            string deepError = data.ContainsKey("deep_error")
+                ? Convert.ToString(data["deep_error"]) : "";
 
             if (!string.IsNullOrEmpty(lastError))
                 SetStatus("Проблема", Theme.Bad, lastError);
+            else if (trafficOk == false)
+                SetStatus("Нет интернета через узел", Theme.Bad,
+                    string.IsNullOrEmpty(deepError)
+                        ? "Мост отвечает, но реальный сайт через узел не открылся."
+                        : deepError);
             else if (source == "browser")
                 SetStatus("Подключено", Theme.Warn, "Сессия из кэша браузера — API Bunny недоступен.");
+            else if (trafficOk == null)
+                SetStatus("Подключаюсь", Theme.Warn, "Проверяю, открываются ли сайты через узел…");
             else
-                SetStatus("Подключено", Theme.Ok, "Мост отвечает, трафик идёт.");
+                SetStatus("Подключено", Theme.Ok, "Сайты открываются через узел.");
 
             string[] placeParts = currentPlaceName.Split(
                 new[] { " · " }, StringSplitOptions.RemoveEmptyEntries);
@@ -3272,7 +3586,7 @@ namespace BunnySwitch
                 + "\nУзел: " + providerKey + ":" + currentServer);
 
             tileLatency.Value = pingText;
-            tips.SetToolTip(tileLatency, "Задержка ответа моста (последний опрос).");
+            tips.SetToolTip(tileLatency, "Пинг текущего узла (то же число, что в списке серверов).");
 
             int seconds = expiresRaw == null ? 0 : Convert.ToInt32(expiresRaw);
             tileSession.Value = seconds > 0
@@ -3307,7 +3621,7 @@ namespace BunnySwitch
             }
             int activeConns = data["active_conns"] == null ? 0 : Convert.ToInt32(data["active_conns"]);
             int activityAge = data["activity_age"] == null ? -1 : Convert.ToInt32(data["activity_age"]);
-            bool connected = string.IsNullOrEmpty(lastError)
+            bool connected = trafficOk != false && string.IsNullOrEmpty(lastError)
                 && (activeConns > 0 || (anyApp && activityAge >= 0 && activityAge <= 90));
             SetTrayState(connected);
             UpdateProxyMode();
@@ -3523,7 +3837,7 @@ namespace BunnySwitch
                 }
                 tips.SetToolTip(lblStatus, string.IsNullOrEmpty(detail) ? text : detail);
                 if (!reconnecting)
-                    btnReconnect.Text = color == Theme.Bad ? "Подключить" : "Переподключить";
+                    btnReconnect.Text = "Перезапустить";
                 pnlSide.Invalidate();
             });
         }
@@ -3605,12 +3919,15 @@ namespace BunnySwitch
         private string ServerRowText(ServerItem place)
         {
             if (place.Auto)
-                return "Авто · лучший";
+                return "Лучший сейчас";
             return place.Place + " · " + place.Short;
         }
 
         private string ServerRowTip(ServerItem place)
         {
+            if (place.Auto)
+                return "Самый быстрый живой узел на этот момент.\n"
+                    + "Выбор закрепит его; автоматическое переключение — отдельный тумблер.";
             return place.Name + "\nУзел: " + place.BestTitle;
         }
 
@@ -3629,6 +3946,16 @@ namespace BunnySwitch
         {
             lastServerList = list;
             List<ServerItem> all = ParsePlaceItems(list);
+            // «Текущий» определяем по статусу, а не по флагу из списка мест:
+            // список может отставать на десятки секунд, и выбор отскакивал назад.
+            string statusKey = currentProvider + ":" + currentServer;
+            foreach (ServerItem place in all)
+            {
+                place.Current = place.Tag == statusKey
+                    || statusKey == place.Key
+                    || statusKey.EndsWith(":" + place.Provider + ":" + place.Key)
+                    || statusKey.EndsWith(":" + place.Key);
+            }
             currentPlaceName = "";
             foreach (ServerItem place in all)
                 if (place.Current)
@@ -3642,16 +3969,15 @@ namespace BunnySwitch
                     if (place.Alive) { best = place; break; }
                 if (best == null)
                     best = all[0];
-                best.Auto = true;
-                shown.Add(best);
                 if (serversExpanded)
                 {
-                    foreach (ServerItem place in all)
-                        if (!place.Auto)
-                            shown.Add(place);
+                    // В раскрытом виде все места показываем ровно по одному разу.
+                    shown.AddRange(all);
                 }
                 else
                 {
+                    best.Auto = true;
+                    shown.Add(best);
                     int top = 0;
                     foreach (ServerItem place in all)
                     {
@@ -3788,7 +4114,18 @@ namespace BunnySwitch
         {
             if (string.IsNullOrEmpty(key))
                 return;
+            // Сразу отмечаем выбор в списке: статус придёт через секунду-две,
+            // а окно не должно показывать старый сервер.
+            int cut = key.IndexOf(':');
+            if (cut > 0)
+            {
+                currentProvider = key.Substring(0, cut);
+                currentServer = key.Substring(cut + 1);
+                if (lastServerList != null)
+                    ApplyServers(lastServerList);
+            }
             Log("Переключение на " + key);
+            SetStatus("Переключаюсь…", Theme.Warn, "Проверяю новый сервер.");
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
@@ -3829,24 +4166,41 @@ namespace BunnySwitch
 
         private bool reconnecting;
 
+        /// <summary>Кнопка «Перезапустить»: полностью останавливает и заново
+        /// поднимает мост, окно при этом не трогаем. Повторные нажатия
+        /// до конца перезапуска игнорируются.</summary>
         private void OnReconnect(object sender, EventArgs e)
         {
             if (reconnecting)
                 return;
-            Log("Проверка соединения…");
             reconnecting = true;
             btnReconnect.Enabled = false;
-            btnReconnect.Text = "Переподключение…";
+            btnReconnect.Text = "Перезапускаю…";
+            SetStatus("Перезапуск моста…", Theme.Warn);
+            Log("Ручной перезапуск моста:");
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
-                    HttpGet("http://127.0.0.1:" + port + "/bunny-bridge-check", 40000);
-                    UpdateStatus();
+                    if (RestartBridgeNow("кнопка"))
+                    {
+                        // Проверку трафика не ждём: её и так делает сам мост
+                        // каждые 25 секунд. Перезапуск считается законченным сразу.
+                        UpdateStatus();
+                    }
+                    else
+                    {
+                        Ui(delegate
+                        {
+                            SetStatus("Мост не поднялся", Theme.Bad,
+                                "Нажмите «Перезапустить» ещё раз через полминуты.");
+                        });
+                    }
                 }
                 catch (Exception ex)
                 {
-                    Log("Ошибка проверки: " + ex.Message);
+                    Log("Ошибка перезапуска моста: " + ex.Message);
+                    Ui(delegate { SetStatus("Мост не отвечает", Theme.Bad, ex.Message); });
                 }
                 finally
                 {
@@ -3854,7 +4208,7 @@ namespace BunnySwitch
                     {
                         reconnecting = false;
                         btnReconnect.Enabled = true;
-                        btnReconnect.Text = "Переподключить";
+                        btnReconnect.Text = "Перезапустить";
                     });
                 }
             });
@@ -4234,20 +4588,32 @@ namespace BunnySwitch
         {
             if (!enabled)
             {
-                RunHidden(SystemExe("schtasks.exe"), "/Delete /TN \"" + TaskName + "\" /F", 20000);
+                if (Program.IsElevated())
+                    RunHidden(SystemExe("schtasks.exe"), "/Delete /TN \"" + TaskName + "\" /F", 20000);
+                else
+                    Program.RunElevated(SystemExe("schtasks.exe"),
+                        "/Delete /TN \"" + TaskName + "\" /F", 20000);
                 return StartupTaskExists() ? "задача автозапуска не удалилась" : null;
             }
 
             // Миграция со старого бренда: удаляем оставшуюся задачу "BunnySwitch".
             // Если её нет, schtasks вернёт ошибку — она нам не мешает.
-            RunHidden(SystemExe("schtasks.exe"),
-                "/Delete /TN \"" + LegacyTaskName + "\" /F", 20000);
+            if (Program.IsElevated())
+                RunHidden(SystemExe("schtasks.exe"),
+                    "/Delete /TN \"" + LegacyTaskName + "\" /F", 20000);
+            else
+                Program.RunElevated(SystemExe("schtasks.exe"),
+                    "/Delete /TN \"" + LegacyTaskName + "\" /F", 20000);
 
             string exe = Application.ExecutablePath;
             string quoted = "\"" + exe + "\"";
             string arguments = "/Create /TN \"" + TaskName + "\" /TR \"" +
                 quoted.Replace("\"", "\\\"") + " --tray\" /SC ONLOGON /RL HIGHEST /F";
-            string output = RunHidden(SystemExe("schtasks.exe"), arguments, 20000);
+            string output = "";
+            if (Program.IsElevated())
+                output = RunHidden(SystemExe("schtasks.exe"), arguments, 20000);
+            else if (!Program.RunElevated(SystemExe("schtasks.exe"), arguments, 20000))
+                output = "запрос прав администратора отклонён";
             if (StartupTaskExists())
                 return null;
             string detail = (output ?? "").Trim();
@@ -4370,6 +4736,8 @@ namespace BunnySwitch
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Открыть папку логов", null,
                 delegate { try { Process.Start("explorer.exe", logsDir); } catch { } });
+            menu.Items.Add("Перезапустить мост", null,
+                delegate { OnReconnect(null, EventArgs.Empty); });
             menu.Items.Add("Открыть ProxyBridge", null, delegate { StartProxyBridge(); });
             menu.Items.Add("Свернуть в трей", null, delegate { HideToTray(); });
             menu.Items.Add(new ToolStripSeparator());
@@ -4391,6 +4759,15 @@ namespace BunnySwitch
         {
             if (exiting)
                 return;
+            // При выключении/перезагрузке Windows и завершении из диспетчера
+            // не показываем диалог и не блокируем завершение сеанса.
+            if (e.CloseReason == CloseReason.WindowsShutDown
+                || e.CloseReason == CloseReason.TaskManagerClosing)
+            {
+                exiting = true;
+                DisableSystemProxy();
+                return;
+            }
             e.Cancel = true;
             if (closeAction == "tray")
             {
@@ -4516,6 +4893,18 @@ namespace BunnySwitch
                         txtLog.Text = string.Join("\r\n", txtLog.Lines, 200, txtLog.Lines.Length - 200);
                     txtLog.AppendText(line + "\r\n");
                     Directory.CreateDirectory(logsDir);
+                    try
+                    {
+                        FileInfo info = new FileInfo(guiLog);
+                        if (info.Exists && info.Length > 2 * 1024 * 1024)
+                        {
+                            string old = guiLog + ".1";
+                            if (File.Exists(old))
+                                File.Delete(old);
+                            File.Move(guiLog, old);
+                        }
+                    }
+                    catch { }
                     File.AppendAllText(guiLog, DateTime.Now.ToString("yyyy-MM-dd ") + line + "\r\n", Encoding.UTF8);
                     try
                     {

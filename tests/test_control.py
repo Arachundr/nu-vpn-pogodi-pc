@@ -7,6 +7,7 @@
 """
 
 import http.client
+import json
 import os
 import socket
 import sys
@@ -37,6 +38,9 @@ class ControlApiTest(unittest.TestCase):
         self.base, self.settings_path, self.logs = _helpers.make_temp_app()
         self._saved = (bunny_bridge.SETTINGS, bunny_bridge.CONFIG_DIR,
                        bunny_bridge.LOGS_DIR, bunny_bridge.LOG_FILE)
+        self._saved_token = bunny_bridge._CONTROL_TOKEN
+        self._saved_listen = bunny_bridge.LISTEN
+        bunny_bridge._CONTROL_TOKEN = "test-token"
         self._saved_latency = dict(bunny_bridge._LATENCY)
         # Список Bunny в тестах статический: живой каталог API делает набор
         # серверов непредсказуемым и ходит в сеть.
@@ -61,6 +65,7 @@ class ControlApiTest(unittest.TestCase):
         self.server.bind(("127.0.0.1", 0))
         self.server.listen(8)
         self.port = self.server.getsockname()[1]
+        bunny_bridge.LISTEN = ("127.0.0.1", self.port)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
@@ -73,6 +78,8 @@ class ControlApiTest(unittest.TestCase):
             pass
         self._thread.join(timeout=2)
         bunny_bridge.bunny_api.ordered_keys = self._saved_keys
+        bunny_bridge._CONTROL_TOKEN = self._saved_token
+        bunny_bridge.LISTEN = self._saved_listen
         bunny_bridge.SETTINGS, bunny_bridge.CONFIG_DIR, \
             bunny_bridge.LOGS_DIR, bunny_bridge.LOG_FILE = self._saved
         bunny_bridge._LATENCY.clear()
@@ -88,10 +95,11 @@ class ControlApiTest(unittest.TestCase):
             threading.Thread(target=bunny_bridge.handle_client,
                              args=(client,), daemon=True).start()
 
-    def get(self, path):
+    def get(self, path, token="test-token"):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            conn.request("GET", path)
+            headers = {"X-Bridge-Token": token} if token is not None else {}
+            conn.request("GET", path, headers=headers)
             response = conn.getresponse()
             body = response.read().decode("utf-8", "replace")
             return response.status, body
@@ -351,6 +359,23 @@ class ControlApiTest(unittest.TestCase):
         self.assertEqual(len(data["checks"]), 3)
         self.assertNotIn("super-secret", body)
         self.assertNotIn("user:super-secret", body)
+
+    def test_mutating_control_requires_token(self):
+        status, _body = self.get("/bunny-bridge-autoswitch?on=0", token=None)
+        self.assertEqual(status, 403)
+        status, _body = self.get("/bunny-bridge-autoswitch?on=0", token="wrong")
+        self.assertEqual(status, 403)
+        status, body = self.get("/bunny-bridge-autoswitch?on=0")
+        self.assertEqual(status, 200, body)
+        self.assertFalse(json.loads(body)["autoswitch"])
+
+    def test_read_only_endpoints_stay_open(self):
+        status, body = self.get("/bunny-bridge-status", token=None)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["ok"])
+
+    def test_is_our_bridge_sees_test_server(self):
+        self.assertTrue(bunny_bridge.is_our_bridge(timeout=2))
 
 
 if __name__ == "__main__":

@@ -1063,7 +1063,23 @@ class RusVpnProvider(Provider):
         node = nodes.get(name)
         if node is None:
             raise ProviderError(f"rusvpn: сервер '{name}' не найден")
-        return dict(node)
+        session = dict(node)
+        session.setdefault("username", "")
+        session.setdefault("password", "")
+        session["expires_at"] = int((time.time() + self.session_ttl) * 1000)
+        return session
+
+    def peek(self, key=None):
+        name = str(key or "").strip()
+        with self._lock:
+            node = self._nodes.get(name)
+        if not node:
+            return None
+        session = dict(node)
+        session.setdefault("username", "")
+        session.setdefault("password", "")
+        session["expires_at"] = int((time.time() + self.session_ttl) * 1000)
+        return session
 
 
 # ---------------------------------------------------------------- anonvpn
@@ -1989,15 +2005,17 @@ class UnifiedProvider(Provider):
             entries = dict(self._entries)
         return [(ident, entries[ident]["label"]) for ident in order]
 
-    def entry(self, key=None):
-        self._ensure()
+    def entry(self, key=None, cached_only=False):
+        if not cached_only:
+            self._ensure()
         with self._lock:
             item = self._entries.get(str(key or ""))
         return dict(item) if item else None
 
-    def candidates(self, limit=3, exclude=None):
+    def candidates(self, limit=3, exclude=None, cached_only=False):
         """Ближайшие узлы пула по ping_ms (для /bunny-bridge-status)."""
-        self._ensure()
+        if not cached_only:
+            self._ensure()
         skip = set(exclude or [])
         with self._lock:
             order = list(self._order)

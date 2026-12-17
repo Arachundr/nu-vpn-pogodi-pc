@@ -4,9 +4,9 @@
 проверяется руками — по шагам ниже. Отмечайте `[x]` и записывайте, что
 видно в `logs\gui.log` / `logs\bridge.log` / `config\settings.json`.
 
-Стенд: `D:\Programs\BunnySwitch_test`, запуск `RUN-TEST.cmd`
+Стенд: `D:\Programs\NuVpnPogodi_test`, запуск `RUN-TEST.cmd`
 (`BUNNY_NO_PROXYBRIDGE=1`, `BUNNY_NO_ELEVATE=1`, `BUNNY_BRIDGE_PORT=8891`).
-Живую установку (`D:\Programs\BunnySwitch\dist`, порт 8899) не трогаем.
+Живую установку (`D:\Programs\NuVpnPogodiPC\dist`, порт 8899) не трогаем.
 
 ## 1. Старт
 - [ ] Первый запуск без `--show` показывает окно (нет `first_run_done`).
@@ -40,7 +40,7 @@
 - [ ] Остальные программы не пропали.
 
 ## 6. Выход
-- [ ] Меню трея → «Выход» → процесс `BunnySwitch.exe` завершился.
+- [ ] Меню трея → «Выход» → процесс `NuVpnPogodi.exe` завершился.
 - [ ] Мост погашен (порт 8891 закрыт).
 - [ ] Если был включён системный прокси — он вернулся к исходному
       (`_audit\test_phase3.py` проверяет это автоматически).
@@ -50,7 +50,7 @@
 - [ ] Галочка «Запускать при входе» включается и сохраняется
       (`settings.json → autostart: true`).
 - [ ] После включения реально существует задача Windows:
-      `schtasks /Query /TN BunnySwitch /XML` отдаёт `<Task`.
+      `schtasks /Query /TN NuVpnPogodi /XML` отдаёт `<Task`.
 - [ ] Если задачу создать нельзя (например, политика), галочка сама снимается,
       в журнале причина — UI не обещает того, чего нет.
 - [ ] Выключение удаляет задачу (`schtasks /Query` → «не найдено»).

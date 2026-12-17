@@ -14,7 +14,8 @@ env = dict(os.environ)
 env["PATH"] = r"C:\Windows\System32;C:\Windows"
 p = subprocess.run([CSC, "/nologo", "/target:winexe", "/platform:anycpu",
                     "/optimize+", "/out:" + out, "/win32manifest:app.manifest",
-                    "/r:System.Web.Extensions.dll", "BunnySwitch.cs"],
+                    "/r:System.Web.Extensions.dll", "BunnySwitch.cs",
+                    "AssemblyInfo.cs"],
                    cwd=BUILD, env=env, capture_output=True, text=True,
                    encoding="utf-8", errors="replace")
 print(p.stdout)

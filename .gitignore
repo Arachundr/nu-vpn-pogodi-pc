@@ -11,8 +11,12 @@ dist/*.old
 
 # secrets / machine-specific runtime config — never commit
 config/install_id.txt
+config/bridge_token.txt
+config/proxybridge_owned.txt
 dist/config/install_id.txt
 dist/config/settings.json
+dist/config/bridge_token.txt
+dist/config/proxybridge_owned.txt
 _audit/baseline_*/config/
 _backup-*/
 
