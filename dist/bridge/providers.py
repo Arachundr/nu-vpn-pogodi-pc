@@ -150,7 +150,7 @@ class Provider:
     rotate = "per_request"    # per_request|per_session
     allow_ports = None        # None = любые порты, иначе список int
     connect_timeout = 8.0
-    health_url = "https://api.ipify.org"
+    health_url = "https://core.telegram.org/"
     limits = ""
     via = ""                  # ключ провайдера-«носителя»: дозвон через него
     session_ttl = JSON_TTL_DEFAULT

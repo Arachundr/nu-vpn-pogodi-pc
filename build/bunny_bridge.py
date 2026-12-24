@@ -22,6 +22,7 @@ import ctypes
 import hmac
 import json
 import os
+import queue
 import re
 import secrets
 import socket
@@ -52,7 +53,10 @@ PORT = int(os.environ.get("BUNNY_BRIDGE_PORT", "8899"))
 LISTEN = ("127.0.0.1", PORT)
 RETRIES = 2
 RETRY_PAUSE = 0.6
-CONNECT_TIMEOUT = 20
+CONNECT_TIMEOUT = 8            # быстрый отказ: не держим приложение 20 с на мёртвом узле
+HEDGE_DELAY = 2.0              # текущий узел молчит дольше — параллельно пробуем запасные
+DIAL_TIMEOUT = 8              # сколько ждём туннель до отказа
+FALLBACK_TRIES = 3             # сколько запасных узлов перебрать при отказе
 CHECK_INTERVAL = 25          # секунд между проверками
 CHECK_TIMEOUT = 8
 CHECK_HOST = "www.gstatic.com"
@@ -68,9 +72,15 @@ PING_PARALLEL = 8            # сколько проверок идёт одно
 PROVIDER_FAIL_PAUSE = 120    # недоступный провайдер не дёргаем повторно 2 минуты
 AUTOCONNECT_PROBES = 8       # сколько узлов прозвонить на холодном старте
 DIAG_TIMEOUT = 8             # таймаут проверки api.ipify/t.me/telegram
-DIAG_TARGETS = ("https://api.ipify.org", "https://t.me", "https://web.telegram.org")
+DIAG_TARGETS = (
+    ("https://api.ipify.org", 1),
+    ("https://t.me", 1),
+    ("https://web.telegram.org", 1),
+    ("https://telegram.org/img/t_logo.png", 4096),
+)
 DEEP_TIMEOUT = 8             # реальная проверка «сайт открывается», не только CONNECT
-DEEP_FALLBACK_URL = "https://api.ipify.org"
+DEEP_FALLBACK_URL = "https://core.telegram.org/"
+DEEP_MIN_BYTES = 16384       # проверяем не только код ответа, но и что данные реально идут
 
 PLACE_SHORT = {
     "bunny": "BN", "censor": "CT", "dp": "DP",
@@ -378,9 +388,56 @@ def mark_activity(delta):
         _state["active_conns"] = max(0, _state["active_conns"] + delta)
 
 
+def _endpoint_id(provider_key, server_key):
+    """Один и тот же реальный узел у разных провайдеров даёт один id."""
+    if provider_key == "unified" and ":" in str(server_key):
+        return str(server_key)
+    return f"{provider_key}:{server_key}"
+
+
+def _unified_covered():
+    """source -> ключи живых узлов общего каталога (только память/диск, без сети)."""
+    prov = _providers.get("unified")
+    if prov is None or not getattr(prov, "enabled", False):
+        return {}
+    entries = {}
+    try:
+        with prov._lock:
+            entries = dict(prov._entries)
+        if not entries:
+            data = prov._read_cache()
+            if data:
+                entries = prov._parse_catalog(data) or {}
+    except Exception:
+        return {}
+    covered = {}
+    for _ident, item in entries.items():
+        source = str(item.get("source") or "").strip().lower()
+        key = str(item.get("key") or "")
+        if source and key:
+            covered.setdefault(source, set()).add(key)
+    return covered
+
+
+def _filter_pairs(provider_key, pairs):
+    """Для отдельного провайдера оставляет только узлы, живые в общем каталоге."""
+    if provider_key == "unified":
+        return list(pairs)
+    ok = _unified_covered().get(provider_key)
+    if not ok:
+        return list(pairs)
+    return [(key, title) for key, title in pairs if key in ok]
+
+
+def listed_servers(provider_key):
+    """Узлы провайдера для показа и выбора: без мёртвых ключей и дублей."""
+    pairs = list(get_provider(provider_key).servers())
+    return _filter_pairs(provider_key, pairs)
+
+
 def server_keys(provider_key=None):
     try:
-        return [key for key, _title in get_provider(provider_key).servers()]
+        return [key for key, _title in listed_servers(provider_key)]
     except Exception:
         return []
 
@@ -439,11 +496,29 @@ def latency_ms(provider_key, server_key):
 
 
 def _candidate_chain():
-    """Все (provider, server) пары в порядке перебора: сначала быстрые живые."""
+    """Все (provider, server) пары в порядке перебора: сначала быстрые живые.
+
+    Узлы, уже входящие в общий каталог, не дублируются отдельными
+    провайдерами; мёртвые ключи в цепочку не попадают.
+    """
     order = providers.enabled_order(_providers, settings_snapshot())
+    covered = _unified_covered()
     pairs = []
+    seen = set()
     for name in order:
-        for server in server_keys(name):
+        if name != "unified" and name in covered:
+            continue
+        provider = _providers.get(name)
+        if provider is None:
+            continue
+        # Только готовый список провайдера; если его ещё нет, обновление
+        # уходит в фон. Мёртвые RusVPN/AnonVPN с сетевыми таймаутами не
+        # должны задерживать открытие туннеля ни на секунду.
+        for server, _title in provider_servers(name, provider, first_wait=0.25):
+            ident = _endpoint_id(name, server)
+            if ident in seen:
+                continue
+            seen.add(ident)
             pairs.append((name, server))
 
     def rank(pair):
@@ -708,72 +783,128 @@ def _next_usable_candidate(tried, target_port):
         notes.append(note)
 
 
-def open_tunnel(target_host, target_port):
-    """Текущий провайдер/сервер; при провале и автопереключении — кандидаты.
+def _dial_candidate(provider_key, server_key, target_host, target_port, force):
+    session = get_session(provider_key, server_key, force=force)
+    return dial_upstream(provider_key, session, target_host, target_port,
+                         timeout=upstream_timeout(provider_key))
 
-    Порт-политика больше не роняет соединение сразу: если текущий провайдер
-    не умеет этот порт, при включённом автопереключении ищем того, кто умеет,
-    а понятная ошибка выдаётся только когда порт не разрешён ни у кого.
+
+def _race_tunnel(candidates, target_host, target_port):
+    """Открывает туннель через первого, кто ответил.
+
+    Текущий узел пробуем первым; если он молчит дольше HEDGE_DELAY, рядом
+    запускаются запасные. Ошибка текущего узла сразу запускает следующего,
+    не дожидаясь конца таймаута.
+    """
+    results = queue.Queue()
+    stop = threading.Event()
+    lock = threading.Lock()
+    state = {"winner": False, "errors": []}
+
+    def worker(prov, srv, force):
+        try:
+            up = _dial_candidate(prov, srv, target_host, target_port, force)
+        except Exception as e:  # noqa: BLE001 - собираем причины для ошибки
+            results.put(("err", (prov, srv), e))
+            return
+        with lock:
+            won = not state["winner"] and not stop.is_set()
+            if won:
+                state["winner"] = True
+        if won:
+            results.put(("ok", (prov, srv), up))
+        else:
+            try:
+                up.close()
+            except OSError:
+                pass
+
+    def launch(index):
+        prov, srv, force = candidates[index]
+        threading.Thread(target=worker, args=(prov, srv, force),
+                         daemon=True).start()
+
+    launch(0)
+    launched = 1
+    pending = 1
+    hedge_at = time.monotonic() + HEDGE_DELAY
+    deadline = hedge_at + DIAL_TIMEOUT
+    while time.monotonic() < deadline:
+        if (not state["winner"] and launched < len(candidates)
+                and (pending == 0 or time.monotonic() >= hedge_at)):
+            launch(launched)
+            launched += 1
+            pending += 1
+            continue
+        if pending == 0 and (state["winner"] or launched >= len(candidates)):
+            break
+        wait = 0.2
+        if launched < len(candidates) and not state["winner"]:
+            wait = max(0.01, min(wait, hedge_at - time.monotonic()))
+        try:
+            kind, pair, payload = results.get(timeout=wait)
+        except queue.Empty:
+            continue
+        pending -= 1
+        if kind == "ok":
+            stop.set()
+            return payload, pair
+        state["errors"].append(f"{pair[0]}:{pair[1]}: {payload}")
+        log(f"dial {pair[0]}:{pair[1]} failed: {type(payload).__name__}: {payload}")
+    stop.set()
+    raise RuntimeError("; ".join(state["errors"]) or "dial timeout")
+
+
+def open_tunnel(target_host, target_port):
+    """Текущий узел, а при отказе/зависании — быстрый переход на запасной.
+
+    Порт-политика не роняет соединение сразу: если текущий провайдер не умеет
+    этот порт, ищем того, кто умеет. Двадцать секунд на мёртвом узле больше
+    не ждём: таймаут один короткий, запасные пробуются параллельно.
     """
     provider = current_provider()
     server = current_server()
     port_note = port_error(provider, target_port, server)
-    current_usable = port_note is None
-    last = port_note or "unknown"
-
-    if current_usable:
-        for attempt in range(RETRIES):
-            try:
-                session = get_session(provider, server, force=(attempt > 0))
-                upstream = dial_upstream(provider, session, target_host, target_port,
-                                         timeout=upstream_timeout(provider))
-                note_node_result(provider, server, True)
-                return upstream, server
-            except Exception as e:
-                last = str(e)
-                with _lock:
-                    _state["last_error"] = last
-                log(f"upstream {provider}:{server} failed: {type(e).__name__}: {e}")
-                if attempt == 0:
-                    try:
-                        get_provider(provider).invalidate()
-                    except Exception:
-                        pass
-                time.sleep(RETRY_PAUSE)
-        note_node_result(provider, server, False)
-
+    candidates = []
+    if port_note is None:
+        candidates.append((provider, server, False))
+    port_notes = [port_note] if port_note else []
     with _lock:
         auto = _state["autoswitch"]
     if auto:
         tried = [(provider, server)]
-        port_notes = []
-        attempted = False
-        for _step in range(5):
+        seen = {_endpoint_id(provider, server)} if port_note is None else set()
+        for _step in range(FALLBACK_TRIES):
             cand, notes = _next_usable_candidate(tried, target_port)
             port_notes.extend(notes)
             if cand is None:
                 break
-            attempted = True
-            try:
-                session = get_session(cand[0], cand[1], force=True)
-                upstream = dial_upstream(cand[0], session, target_host, target_port,
-                                         timeout=upstream_timeout(cand[0]))
-                note_node_result(cand[0], cand[1], True)
-                switch_target(cand[0], cand[1], reason="auto after failure")
-                return upstream, cand[1]
-            except Exception as e:
-                last = f"{last}; fallback {cand[0]}:{cand[1]}: {e}"
-                log(f"fallback {cand[0]}:{cand[1]} failed: {e}")
-                note_node_result(cand[0], cand[1], False)
-                try:
-                    get_provider(cand[0]).invalidate()
-                except Exception:
-                    pass
-        if not attempted and port_notes:
+            ident = _endpoint_id(cand[0], cand[1])
+            if ident in seen:
+                continue
+            seen.add(ident)
+            candidates.append((cand[0], cand[1], True))
+    if not candidates:
+        if port_notes:
             message = ("нет провайдера, разрешающего порт %s: %s"
                        % (target_port, "; ".join(dict.fromkeys(port_notes))))
-            last = message if last == port_note else f"{last}; {message}"
-    raise RuntimeError(last)
+        else:
+            message = port_note or "нет доступного сервера"
+        raise RuntimeError(message)
+    try:
+        upstream, pair = _race_tunnel(candidates, target_host, target_port)
+    except Exception as e:
+        for prov, srv, _force in candidates:
+            note_node_result(prov, srv, False)
+        with _lock:
+            _state["last_error"] = str(e)
+        raise RuntimeError(str(e))
+    note_node_result(pair[0], pair[1], True)
+    if (provider, server) != pair and port_note is None:
+        note_node_result(provider, server, False)
+    if pair != (provider, server):
+        switch_target(pair[0], pair[1], reason="auto after failure")
+    return upstream, pair[1]
 
 
 def probe_server(server, timeout=CHECK_TIMEOUT, force=False, provider_key=None,
@@ -832,13 +963,20 @@ def _deep_probe(provider_key, session, timeout):
                    f"User-Agent: {bunny_api.USER_AGENT}\r\n"
                    "Connection: close\r\n\r\n").encode()
         upstream.sendall(request)
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = upstream.recv(4096)
+        buf = b""
+        header_end = -1
+        while True:
+            chunk = upstream.recv(8192)
             if not chunk:
                 break
-            head += chunk
-            if len(head) > 65536:
+            buf += chunk
+            if header_end < 0:
+                idx = buf.find(b"\r\n\r\n")
+                if idx >= 0:
+                    header_end = idx + 4
+            if header_end >= 0 and len(buf) - header_end >= DEEP_MIN_BYTES:
+                break
+            if len(buf) > 512 * 1024:
                 break
     except Exception as e:
         raise RuntimeError(f"deep {url}: {type(e).__name__}: {e}")
@@ -848,6 +986,10 @@ def _deep_probe(provider_key, session, timeout):
                 upstream.close()
             except OSError:
                 pass
+    if header_end < 0:
+        raise RuntimeError(f"deep {url}: нет заголовков ответа")
+    head = buf[:header_end]
+    body_len = len(buf) - header_end
     line = head.split(b"\r\n", 1)[0].decode("latin1", "ignore")
     parts_line = line.split(" ")
     code = 0
@@ -858,7 +1000,10 @@ def _deep_probe(provider_key, session, timeout):
             code = 0
     if not 200 <= code < 400:
         raise RuntimeError(f"deep {url}: HTTP {code or '?'}")
-    return True, f"HTTP {code}"
+    if body_len < DEEP_MIN_BYTES:
+        raise RuntimeError(
+            f"deep {url}: мало данных ({body_len} из {DEEP_MIN_BYTES} байт)")
+    return True, f"HTTP {code} ({body_len} байт)"
 
 
 def check_current(quick=False):
@@ -895,9 +1040,11 @@ def check_current(quick=False):
     if not ok:
         log(f"health {provider}:{server}: FAIL {error} (fails={fails})")
         note_node_result(provider, server, False)
-        if auto and fails >= FAILS_TO_SWITCH and time.time() >= _MANUAL_PIN:
+        if auto and fails >= FAILS_TO_SWITCH:
+            # Мёртвый узел меняем, даже если его выбрали руками: ручной выбор
+            # защищает только живой узел (пока проверки проходят).
             tried = [(provider, server)]
-            for _step in range(5):
+            for _step in range(FALLBACK_TRIES):
                 cand, _notes = _next_usable_candidate(tried, CHECK_PORT)
                 if cand is None:
                     break
@@ -934,7 +1081,7 @@ def switch_target(provider_key, server_key, reason=""):
     if provider is None or not provider.enabled:
         return False
     try:
-        servers = [key for key, _title in provider.servers()]
+        servers = [key for key, _title in listed_servers(provider_key)]
     except Exception:
         servers = []
     if server_key not in servers:
@@ -1033,7 +1180,7 @@ def provider_servers(name, provider, first_wait=2.0, ttl=20):
 
     def work():
         try:
-            box["pairs"] = list(provider.servers())
+            box["pairs"] = _filter_pairs(name, provider.servers())
         except Exception as e:  # noqa: BLE001 - список просто останется прежним
             log_throttled(("rows", name), f"{name}: список не получен: {type(e).__name__}: {e}")
         finally:
@@ -1054,8 +1201,13 @@ def provider_servers(name, provider, first_wait=2.0, ttl=20):
 
 
 def server_rows():
-    """Единый список узлов всех включённых провайдеров, лучшие — первыми."""
+    """Единый список узлов всех включённых провайдеров, лучшие — первыми.
+
+    Если включён общий каталог, он и есть список: отдельные провайдеры
+    (Bunny, Censor, DP) не дают дублей и мёртвых ключей.
+    """
     order = providers.enabled_order(_providers, settings_snapshot())
+    covered = _unified_covered()
     with _lock:
         cur_provider = _state["provider"]
         cur_server = _state["server"]
@@ -1065,6 +1217,8 @@ def server_rows():
     # server_rows звал provider.servers() напрямую и ждал самый медленный
     # каталог (AnonVPN по таймауту) — статус собирался по 90 секунд.
     for name in order:
+        if name != "unified" and name in covered:
+            continue
         provider = _providers.get(name)
         if provider is not None:
             provider_servers(name, provider, first_wait=0.0)
@@ -1072,16 +1226,27 @@ def server_rows():
     while time.time() < deadline:
         with _PROVIDER_LOCK:
             waiting = [name for name in order
+                       if name not in covered or name == "unified"]
+            waiting = [name for name in waiting
                        if _PROVIDER_ROWS.get(name) is None and name in _PROVIDER_BUSY]
         if not waiting:
             break
         time.sleep(0.01)
+    seen = set()
+    current_ident = _endpoint_id(cur_provider, cur_server)
     for name in order:
+        if name != "unified" and name in covered:
+            continue
         if _providers.get(name) is None:
             continue
         with _PROVIDER_LOCK:
             pairs = list(_PROVIDER_ROWS.get(name, (0.0, None))[1] or [])
+        pairs = _filter_pairs(name, pairs)
         for key, title in pairs:
+            ident = _endpoint_id(name, key)
+            if ident in seen:
+                continue
+            seen.add(ident)
             info = latency.get((name, key))
             measured = bool(info and info.get("ok") and info.get("ms") is not None)
             ping = int(info["ms"]) if measured else None
@@ -1093,7 +1258,7 @@ def server_rows():
                 "title": title,
                 "ping_ms": ping,
                 "alive": alive,
-                "current": name == cur_provider and key == cur_server,
+                "current": ident == current_ident,
             })
 
     def rank(row):
@@ -1332,7 +1497,7 @@ def diag_payload():
             "ok": False, "current": current, "provider": provider, "server": server,
             "exit_ip": None, "error": f"{type(e).__name__}: {e}",
             "checks": {url: {"ok": False, "code": None, "ms": None, "error": "нет сессии"}
-                       for url in DIAG_TARGETS},
+                       for url, _min in DIAG_TARGETS},
         }
 
     scheme = str(session.get("scheme") or "http").lower()
@@ -1349,16 +1514,20 @@ def diag_payload():
 
     checks = {}
     exit_ip = None
-    for url in DIAG_TARGETS:
+    first_url = DIAG_TARGETS[0][0]
+    for url, min_bytes in DIAG_TARGETS:
         started = time.time()
         try:
             with opener.open(urllib.request.Request(url), timeout=DIAG_TIMEOUT) as response:
                 code = response.getcode()
-                body = response.read(2048).decode("utf-8", "replace").strip()
-                checks[url] = {"ok": 200 <= code < 400, "code": code,
-                               "ms": int((time.time() - started) * 1000), "error": ""}
-                if url == DIAG_TARGETS[0]:
-                    exit_ip = body[:64]
+                raw = response.read(max(4096, min_bytes + 1024))
+                ok = 200 <= code < 400 and len(raw) >= min_bytes
+                checks[url] = {"ok": ok, "code": code,
+                               "ms": int((time.time() - started) * 1000),
+                               "error": "" if ok else
+                               f"мало данных ({len(raw)} из {min_bytes} байт)"}
+                if url == first_url:
+                    exit_ip = raw[:64].decode("utf-8", "replace").strip()
         except urllib.error.HTTPError as e:
             try:
                 e.close()
@@ -1375,7 +1544,7 @@ def diag_payload():
     return {
         "ok": all(item["ok"] for item in checks.values()),
         "current": current, "provider": provider, "server": server,
-        "exit_ip": exit_ip if checks and checks[DIAG_TARGETS[0]]["ok"] else None,
+        "exit_ip": exit_ip if checks.get(first_url, {}).get("ok") else None,
         "checks": checks,
     }
 
@@ -1387,11 +1556,14 @@ def _ping_targets():
     несколько проходов пинги копятся по всему списку, а не по первым 40.
     """
     order = providers.enabled_order(_providers, settings_snapshot())
+    covered = _unified_covered()
     with _lock:
         current = (_state["provider"], _state["server"])
     per_provider = []
     lengths = {}
     for name in order:
+        if name != "unified" and name in covered:
+            continue
         keys = [key for key in server_keys(name)
                 if (name, key) != current and not node_paused(name, key)]
         if keys:
@@ -1490,11 +1662,10 @@ def _cached_build(name, builder, timeout):
             spent = time.time() - started
             if spent > 5:
                 log(f"cache {name}: собиралось {spent:.0f} с")
-            # Пока собирали, сервер могли переключить — такой ответ уже старый.
-            # Но если готового ответа ещё нет, берём и старый: пустота хуже.
-            with _CACHE_LOCK:
-                empty = _CACHE.get(name) is None
-            if generation == _STATE_GEN or empty:
+            # Пока собирали, сервер могли переключить — такой ответ уже старый
+            # и не должен попасть в кэш даже после его сброса (пустота лучше
+            # старого ответа: следующий запрос соберёт свежий).
+            if generation == _STATE_GEN:
                 with _CACHE_LOCK:
                     _CACHE[name] = data
         except Exception as e:  # noqa: BLE001 - старый ответ всё равно лучше пустоты

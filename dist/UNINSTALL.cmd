@@ -61,10 +61,10 @@ if exist "%BACKUP%" (
   )
 ) else (
   if defined DRY (
-    echo   БУДЕТ: выключить системный прокси, если он выставлен на 127.0.0.1:8899
+    echo   БУДЕТ: выключить системный прокси, если он выставлен на 127.0.0.1 ^(наш мост, любой порт^)
     set /a OK+=1
   ) else (
-    "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'; try { $s = (Get-ItemProperty -Path $k -Name ProxyServer -ErrorAction SilentlyContinue).ProxyServer; if ($s -eq '127.0.0.1:8899') { Set-ItemProperty -Path $k -Name ProxyEnable -Value 0 -Type DWord; Remove-ItemProperty -Path $k -Name ProxyServer -ErrorAction SilentlyContinue; Remove-ItemProperty -Path $k -Name ProxyOverride -ErrorAction SilentlyContinue; exit 0 } else { exit 2 } } catch { exit 1 }"
+    "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'; try { $s = (Get-ItemProperty -Path $k -Name ProxyServer -ErrorAction SilentlyContinue).ProxyServer; if ($s -match '^(https?=)?127\.0\.0\.1:\d+(;\s*(https?=)?127\.0\.0\.1:\d+)*$') { Set-ItemProperty -Path $k -Name ProxyEnable -Value 0 -Type DWord; Remove-ItemProperty -Path $k -Name ProxyServer -ErrorAction SilentlyContinue; Remove-ItemProperty -Path $k -Name ProxyOverride -ErrorAction SilentlyContinue; exit 0 } else { exit 2 } } catch { exit 1 }"
     if errorlevel 2 (
       echo   [ПРОПУЩЕНО] системный прокси не наш или не включён
       set /a SKIP+=1

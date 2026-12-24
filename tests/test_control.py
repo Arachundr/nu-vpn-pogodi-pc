@@ -342,6 +342,8 @@ class ControlApiTest(unittest.TestCase):
                 self.timeout = timeout
                 if "ipify" in request.full_url:
                     return Response(200, b"9.8.7.6")
+                if request.full_url.endswith(".png"):
+                    return Response(200, b"\x89PNG" + b"x" * 5000)
                 return Response(200, b"ok")
 
         opener = Opener()
@@ -356,7 +358,8 @@ class ControlApiTest(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["exit_ip"], "9.8.7.6")
         self.assertEqual(data["current"], "bunny:frankfurt")
-        self.assertEqual(len(data["checks"]), 3)
+        self.assertEqual(len(data["checks"]), 4)
+        self.assertTrue(any(url.endswith(".png") for url in data["checks"]))
         self.assertNotIn("super-secret", body)
         self.assertNotIn("user:super-secret", body)
 

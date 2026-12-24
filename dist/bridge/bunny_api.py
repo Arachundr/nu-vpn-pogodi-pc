@@ -479,7 +479,9 @@ class SessionManager:
 
         try:
             for session in read_browser_sessions():
-                if session.get("server_key") and session["server_key"] != server_key:
+                # Берём только сессию именно этого сервера: запись без ключа
+                # может принадлежать другому узлу, и трафик уйдёт не туда.
+                if session.get("server_key") != server_key:
                     continue
                 with self._lock:
                     self._cache[server_key] = session

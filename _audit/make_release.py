@@ -83,7 +83,7 @@ def verify_zip(out_path, default_bytes):
 
 def main():
     parser = argparse.ArgumentParser(description="Собрать чистый архив Nu-VPN-pogodi-PC")
-    parser.add_argument("--version", default="4.4", help="версия для имени архива")
+    parser.add_argument("--version", default="4.5", help="версия для имени архива")
     args = parser.parse_args()
 
     if not SOURCE.is_dir():

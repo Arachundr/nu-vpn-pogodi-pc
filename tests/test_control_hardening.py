@@ -210,9 +210,10 @@ class HardeningTest(unittest.TestCase):
             bunny_bridge._CACHE["status"] = None
             bunny_bridge._CACHE_BUSY["status"] = False
 
-    # 3. Ручной выбор сервера не отбирается автопереключением.
+    # 3. Мёртвый сервер меняется, даже если его выбрали руками; живой ручной
+    #    выбор проверками не трогается.
 
-    def test_manual_pin_blocks_auto_switch(self):
+    def test_dead_manual_server_is_not_held_for_five_minutes(self):
         from unittest import mock
         calls = []
 
@@ -228,17 +229,25 @@ class HardeningTest(unittest.TestCase):
             bunny_bridge._state["fails"] = 1
             bunny_bridge._state["autoswitch"] = True
             bunny_bridge.check_current()
-        self.assertEqual(calls, [], "при ручном выборе авто не должно искать замену")
+        self.assertTrue(calls, "мёртвый узел должен смениться без 5 минут ожидания")
 
-        bunny_bridge._MANUAL_PIN = 0
+    def test_live_manual_server_is_not_switched(self):
+        from unittest import mock
+        calls = []
+
+        def fake_candidate(tried, port):
+            calls.append(tried)
+            return (("bunny", "vienna_free"), [])
+
+        bunny_bridge._MANUAL_PIN = time.time() + 100
         with mock.patch.object(bunny_bridge, "probe_server",
-                               return_value=(False, None, "dead")), \
+                               return_value=(True, 100, "")), \
                 mock.patch.object(bunny_bridge, "_next_usable_candidate",
                                   side_effect=fake_candidate):
-            bunny_bridge._state["fails"] = 1
+            bunny_bridge._state["fails"] = 0
             bunny_bridge._state["autoswitch"] = True
             bunny_bridge.check_current()
-        self.assertTrue(calls, "без ручного выбора авто должно искать замену")
+        self.assertEqual(calls, [], "живой ручной сервер не трогаем")
 
     def test_manual_switch_sets_pin_and_kicks_check(self):
         checked = {"n": 0}
@@ -296,8 +305,13 @@ class HardeningTest(unittest.TestCase):
             bunny_bridge._STATE_GEN += 1
             thread.join(timeout=3)
             time.sleep(1.2)
-            self.assertNotEqual(bunny_bridge._CACHE["status"]["server"], "STALE",
-                                "запоздавший ответ перезаписал новый статус")
+            # Фоновый поток проверки может честно сбросить кэш в None — это
+            # тоже не запись устаревшего ответа.
+            with bunny_bridge._CACHE_LOCK:
+                current = bunny_bridge._CACHE.get("status")
+            if current is not None:
+                self.assertNotEqual(current.get("server"), "STALE",
+                                    "запоздавший ответ перезаписал новый статус")
         finally:
             bunny_bridge._status_build = saved
             bunny_bridge._CACHE["status"] = None
