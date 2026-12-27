@@ -11,7 +11,18 @@ if /i "%~1"=="--force" set "FORCE=1"
 set "R=%~dp0"
 if "%R:~-1%"=="\" set "R=%R:~0,-1%"
 set "OWNED="
-if exist "%R%\config\proxybridge_owned.txt" set "OWNED=1"
+set "OWPORT="
+set "LEGACY="
+if exist "%R%\config\proxybridge_owned.txt" (
+  set "OWNEDFILE=%R%\config\proxybridge_owned.txt"
+  rem Метка: ровно одно число 1..65535. Разбор в PowerShell: без восьмеричных нулей и лишних строк.
+  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "try { $l=@(Get-Content -LiteralPath $env:OWNEDFILE | Where-Object { $_.Trim() -ne '' }); if ($l.Count -ne 1) { exit 1 }; $n=0; if (-not [int]::TryParse($l[0].Trim(), [ref]$n) -or $n -lt 1 -or $n -gt 65535) { exit 1 }; Write-Output $n } catch { exit 1 }" >"%TEMP%\bs_owned_port.txt" 2>nul
+  if exist "%TEMP%\bs_owned_port.txt" set /p OWPORT=<"%TEMP%\bs_owned_port.txt"
+  del /f /q "%TEMP%\bs_owned_port.txt" >nul 2>&1
+)
+if defined OWPORT set "OWNED=1"
+rem Старая метка «1» (до 24.12.2026) порта не знает: такую установку узнаём только по папке службы.
+if "%OWPORT%"=="1" set "LEGACY=1"
 
 if not defined DRY (
   net session >nul 2>&1
@@ -39,6 +50,9 @@ echo.
 echo [1/4] Останавливаю и удаляю службы перехвата...
 call :maybe_delsvc ProxyBridgeSvc
 call :maybe_delsvc WinDivert
+rem Метка нужна только для разбора служб: после удаления она не должна оставаться.
+rem Если служба оказалась из нашей папки, но не подтвердилась по порту, метку оставляем.
+if not defined DRY if defined OWNED if not defined SVCBLOCK del /f /q "%R%\config\proxybridge_owned.txt" >nul 2>&1
 
 echo.
 echo [2/4] Возвращаю системный прокси...
@@ -132,11 +146,26 @@ pause
 exit /b 0
 
 :maybe_delsvc
-if defined OWNED goto :delsvc
 if defined FORCE goto :delsvc
+if not defined OWNED goto :svc_foreign
+call :ownedsvc "%~1"
+if errorlevel 3 goto :svc_foreign
+if errorlevel 2 goto :svc_unconfirmed
+if errorlevel 1 goto :svc_foreign
+goto :delsvc
+:svc_unconfirmed
+set "SVCBLOCK=1"
+:svc_foreign
 echo   [ПРОПУЩЕНО] служба %~1 не создана этой программой
 set /a SKIP+=1
 exit /b 0
+
+:ownedsvc
+rem 0 = служба наша (файл в нашей папке и порт метки совпал с портом активного профиля);
+rem 2 = файл в нашей папке, но порт не подтверждён; 3 = служба не из нашей папки.
+set "SVCN=%~1"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$dir=(Join-Path $env:LOCALAPPDATA 'BunnySwitch\ProxyBridge').TrimEnd('\'); $ip=''; try { $ip=[string](Get-ItemProperty -Path ('HKLM:\SYSTEM\CurrentControlSet\Services\'+$env:SVCN) -ErrorAction Stop).ImagePath } catch { exit 3 }; $ip=$ip.Trim().Trim([char]34); if ($ip.StartsWith('\??\')) { $ip=$ip.Substring(4) } elseif ($ip.StartsWith('\SystemRoot\')) { $ip=Join-Path $env:SystemRoot $ip.Substring(12) }; if (-not ($ip.StartsWith($dir+'\', [System.StringComparison]::OrdinalIgnoreCase))) { exit 3 }; if ($env:LEGACY -eq '1') { exit 0 }; $p=$null; try { $a=Join-Path $env:APPDATA 'ProxyBridge'; $s=Get-Content -Raw -LiteralPath (Join-Path $a 'settings.json') | ConvertFrom-Json; $n=[string]$s.ActiveProfileName; if ($n) { $j=Get-Content -Raw -LiteralPath (Join-Path $a ('profiles\'+$n+'.pbprofile')) | ConvertFrom-Json; $c=@($j.ProxyConfigs)[0]; if ($c -and $c.Port) { $p=[int]$c.Port } } } catch {}; if (-not $p) { try { $x=[string](Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyServer -ErrorAction SilentlyContinue).ProxyServer; if ($x -match '127\.0\.0\.1:(\d+)') { $p=[int]$matches[1] } } catch {} }; if (-not $p) { exit 2 }; $op=0; if (-not [int]::TryParse($env:OWPORT, [ref]$op) -or $op -lt 1 -or $op -gt 65535 -or $op -ne $p) { exit 2 }; exit 0"
+exit /b %errorlevel%
 
 :delsvc
 sc query "%~1" >nul 2>&1

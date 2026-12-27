@@ -60,6 +60,11 @@ RATE_LIMIT_PAUSE_SEC = 60.0  # пауза к API после ответа 429
 # утечку логина/пароля прокси посторонним.
 _SSL = ssl.create_default_context()
 
+# API и каталоги — напрямую, мимо системного прокси: при старте моста прокси
+# указывает на него же (8899), и запросы получают 502 вместо сессии.
+urllib.request.install_opener(
+    urllib.request.build_opener(urllib.request.ProxyHandler({})))
+
 
 class SessionError(Exception):
     """Не удалось получить сессию ни через API, ни из браузера."""
@@ -174,7 +179,7 @@ def request_session(server_key, install_id, timeout=15):
         "User-Agent": USER_AGENT,
     })
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         detail = ""
@@ -204,7 +209,7 @@ def server_load(timeout=10):
     """Нагрузка серверов (необязательно). Возвращает {key: int(load)} или {}."""
     try:
         req = urllib.request.Request(LOAD_URL, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         servers = data.get("servers")
         if not isinstance(servers, dict):
@@ -241,17 +246,24 @@ def _read_catalog_cache(path):
     return None
 
 
+_CATALOG_MEM = {}  # путь -> {"at": мс, "keys": [...]} — свежесть без записи на диск
+
+
 def catalog_keys(cache_dir=None, timeout=8):
     """Ключи бесплатных серверов из каталога. Никогда не бросает."""
     path = _cache_path(cache_dir)
-    cached = _read_catalog_cache(path)
+    mem = _CATALOG_MEM.get(path)
     now = int(time.time() * 1000)
+    if mem and now - int(mem.get("at") or 0) < CATALOG_CACHE_TTL_MS:
+        return list(mem["keys"])
+    cached = _read_catalog_cache(path)
     if cached and now - int(cached.get("at") or 0) < CATALOG_CACHE_TTL_MS:
+        _CATALOG_MEM[path] = cached
         return [str(k) for k in cached["keys"]]
 
     try:
         req = urllib.request.Request(CATALOG_URL, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
         servers = data.get("servers")
         if not isinstance(servers, list):
@@ -261,11 +273,19 @@ def catalog_keys(cache_dir=None, timeout=8):
                 and item.get("product") == "free"
                 and item.get("enabled") is True
                 and item.get("key")]
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump({"at": now, "keys": keys}, f)
-        except OSError:
-            pass
+        _CATALOG_MEM[path] = {"at": now, "keys": keys}
+        old_keys = (list(cached["keys"]) if cached
+                    else list(mem["keys"]) if mem else None)
+        # Файл переписываем, только если ключи изменились или его нет:
+        # одинаковый каталог не должен каждые 5 минут будить винт.
+        if old_keys != keys or not os.path.isfile(path):
+            try:
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"at": now, "keys": keys}, f)
+                os.replace(tmp, path)
+            except OSError:
+                pass
         return keys
     except Exception:
         if cached:

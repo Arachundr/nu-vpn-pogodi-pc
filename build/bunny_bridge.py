@@ -81,6 +81,9 @@ DIAG_TARGETS = (
 DEEP_TIMEOUT = 8             # реальная проверка «сайт открывается», не только CONNECT
 DEEP_FALLBACK_URL = "https://core.telegram.org/"
 DEEP_MIN_BYTES = 16384       # проверяем не только код ответа, но и что данные реально идут
+# Запасная цель, если основной сайт (core.telegram.org) не открылся через релей:
+# узел считается живым, если через него открывается хотя бы этот.
+DEEP_BACKUP_URL = "https://api.ipify.org/"
 
 PLACE_SHORT = {
     "bunny": "BN", "censor": "CT", "dp": "DP",
@@ -156,7 +159,7 @@ def log(message):
         pass
 
 
-def log_throttled(key, message):
+def log_throttled(key, message, period=None):
     """Пишет не чаще раза в LOG_THROTTLE_SEC на ключ и считает подавленные повторы.
 
     Нужно для повторяющихся отказов (например, «провайдер не умеет порт 80»):
@@ -164,13 +167,14 @@ def log_throttled(key, message):
     а не тысячи одинаковых строк подряд.
     """
     now = time.time()
+    period = LOG_THROTTLE_SEC if period is None else period
     with _lock:
         if len(_LOG_THROTTLE) > 200:
             for stale in [k for k, (ts, _n) in _LOG_THROTTLE.items()
-                          if now - ts > 3600]:
+                          if now - ts > max(3600, period)]:
                 _LOG_THROTTLE.pop(stale, None)
         last, skipped = _LOG_THROTTLE.get(key, (0.0, 0))
-        if last and now - last < LOG_THROTTLE_SEC:
+        if last and now - last < period:
             _LOG_THROTTLE[key] = (last, skipped + 1)
             return False
         _LOG_THROTTLE[key] = (now, 0)
@@ -666,13 +670,17 @@ def dial_upstream(provider_key, session, target_host, target_port, timeout):
                 raise
             if isinstance(direct, _TRANSIENT):
                 _via_sticky[provider_key] = time.monotonic() + VIA_STICKY
-                log(f"direct {provider_key} unreachable: "
-                    f"{type(direct).__name__}: {direct}; via {via}")
+                log_throttled(("direct", provider_key),
+                              f"direct {provider_key} unreachable: "
+                              f"{type(direct).__name__}: {direct}; via {via}",
+                              period=3600)
             else:
                 # Узел ответил (403/407/502 и подобное) — дорога не при чём,
                 # «мёртвым» провайдера не помечаем, но через носителя попробуем.
-                log(f"direct {provider_key} ответил {type(direct).__name__}: "
-                    f"{direct}; via {via} без липкой памяти")
+                log_throttled(("direct-answer", provider_key),
+                              f"direct {provider_key} ответил {type(direct).__name__}: "
+                              f"{direct}; via {via} без липкой памяти",
+                              period=3600)
     else:
         direct_error = RuntimeError("direct skipped (sticky via)")
 
@@ -746,10 +754,8 @@ def port_error(provider_key, target_port, server_key=None):
                 return None
         except (TypeError, ValueError):
             pass
-    log_throttled(
-        ("port", provider_key, server_key, target_port),
-        f"port blocked: provider={provider_key} server={server_key} "
-        f"port={target_port} allow_ports={allowed}")
+    # Не логируем: это штатный пропуск кандидата по паспорту, а не сбой.
+    # Каждый HTTP-запрос клиента на порт 80 давал 4 строки в журнал.
     return (f"{provider_key}:{server_key}: порт {target_port} не разрешён "
             f"(allow_ports={allowed})")
 
@@ -942,9 +948,27 @@ def _deep_probe(provider_key, session, timeout):
 
     Важно: dial_upstream учитывает «носителя» (via), поэтому проверка не
     считает Browsec мёртвым только потому, что до него нет прямого дозвона.
+    Если основной сайт не открылся (релей рвёт TLS или молчит), пробуем
+    запасной: один глючный сайт не должен делать живой узел мёртвым.
     """
     url = str(getattr(get_provider(provider_key), "health_url", "")
               or DEEP_FALLBACK_URL)
+    deadline = time.monotonic() + timeout
+    try:
+        return _deep_get(url, provider_key, session, timeout, DEEP_MIN_BYTES)
+    except Exception as first:
+        if not DEEP_BACKUP_URL or url == DEEP_BACKUP_URL:
+            raise
+        left = deadline - time.monotonic()
+        if left < 0.5:
+            raise RuntimeError(f"{first}; на запасную проверку не осталось времени")
+        try:
+            return _deep_get(DEEP_BACKUP_URL, provider_key, session, left, 0)
+        except Exception as second:
+            raise RuntimeError(f"{first}; запасная {second}")
+
+
+def _deep_get(url, provider_key, session, timeout, min_bytes):
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname or "api.ipify.org"
     secure = parts.scheme.lower() == "https"
@@ -952,13 +976,25 @@ def _deep_probe(provider_key, session, timeout):
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
+    deadline = time.monotonic() + timeout
+
+    def settle(sock):
+        # Таймаут на весь запрос, а не на каждый recv: иначе зависший сайт
+        # держит проверку бесконечно (recv тянет по таймауту заново).
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("deep: время вышло")
+        sock.settimeout(left)
+
     upstream = None
     try:
         upstream = dial_upstream(provider_key, session, host, port,
                                  timeout=min(timeout, DEEP_TIMEOUT))
+        settle(upstream)
         if secure:
             upstream = ssl.create_default_context().wrap_socket(
                 upstream, server_hostname=host)
+            settle(upstream)
         request = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
                    f"User-Agent: {bunny_api.USER_AGENT}\r\n"
                    "Connection: close\r\n\r\n").encode()
@@ -966,6 +1002,8 @@ def _deep_probe(provider_key, session, timeout):
         buf = b""
         header_end = -1
         while True:
+            if deadline - time.monotonic() <= 0:
+                break
             chunk = upstream.recv(8192)
             if not chunk:
                 break
@@ -974,7 +1012,7 @@ def _deep_probe(provider_key, session, timeout):
                 idx = buf.find(b"\r\n\r\n")
                 if idx >= 0:
                     header_end = idx + 4
-            if header_end >= 0 and len(buf) - header_end >= DEEP_MIN_BYTES:
+            if header_end >= 0 and len(buf) - header_end >= min_bytes:
                 break
             if len(buf) > 512 * 1024:
                 break
@@ -987,6 +1025,8 @@ def _deep_probe(provider_key, session, timeout):
             except OSError:
                 pass
     if header_end < 0:
+        if deadline - time.monotonic() <= 0:
+            raise RuntimeError(f"deep {url}: таймаут")
         raise RuntimeError(f"deep {url}: нет заголовков ответа")
     head = buf[:header_end]
     body_len = len(buf) - header_end
@@ -1000,9 +1040,9 @@ def _deep_probe(provider_key, session, timeout):
             code = 0
     if not 200 <= code < 400:
         raise RuntimeError(f"deep {url}: HTTP {code or '?'}")
-    if body_len < DEEP_MIN_BYTES:
+    if body_len < min_bytes:
         raise RuntimeError(
-            f"deep {url}: мало данных ({body_len} из {DEEP_MIN_BYTES} байт)")
+            f"deep {url}: мало данных ({body_len} из {min_bytes} байт)")
     return True, f"HTTP {code} ({body_len} байт)"
 
 
@@ -1038,7 +1078,10 @@ def check_current(quick=False):
         auto = _state["autoswitch"]
         _STATE_GEN += 1
     if not ok:
-        log(f"health {provider}:{server}: FAIL {error} (fails={fails})")
+        if fails == 1:
+            # Пишем только начало серии отказов: при спящем винте каждая
+            # строка в журнал - это раскрутка диска, а не диагностика.
+            log(f"health {provider}:{server}: FAIL {error} (fails={fails})")
         note_node_result(provider, server, False)
         if auto and fails >= FAILS_TO_SWITCH:
             # Мёртвый узел меняем, даже если его выбрали руками: ручной выбор
@@ -1055,6 +1098,19 @@ def check_current(quick=False):
                     f"{ok2} {error2}")
                 if ok2:
                     switch_target(cand[0], cand[1], reason="health")
+                    # probe только что прошёл через cand: не оставляем окно
+                    # на 25 секунд в «Подключаюсь» до следующего круга.
+                    with _lock:
+                        if (_state["provider"] == cand[0]
+                                and _state["server"] == cand[1]):
+                            _state["traffic_ok"] = True
+                            _state["last_check"] = int(time.time())
+                            _state["last_deep_check"] = int(time.time())
+                            _state["deep_error"] = ""
+                            _state["last_error"] = ""
+                            if _latency2 is not None:
+                                _state["latency_ms"] = _latency2
+                            _STATE_GEN += 1
                     break
     else:
         note_node_result(provider, server, True)
@@ -1127,7 +1183,9 @@ def kick_check(quick=False):
     """
     global _CHECK_AT
     with _lock:
-        if time.time() - _CHECK_AT < 5:
+        # Ручной выбор и смена узла проверяются сразу: 5-секундный троттл
+        # после автопроверки оставлял окно в «Подключаюсь» до следующего круга.
+        if not quick and time.time() - _CHECK_AT < 5:
             return
         _CHECK_AT = time.time()
 
@@ -1152,6 +1210,7 @@ def health_loop():
 _PROVIDER_ROWS = {}      # имя -> (время, список) — последний известный список узлов
 _PROVIDER_BUSY = set()   # провайдеры, у которых список обновляется сейчас
 _PROVIDER_FAIL = {}      # имя -> время, до которого не пробуем снова (каталог не отвечает)
+_PROVIDER_FAIL_LOGGED = set()  # провайдеры, чей текущий отказ уже записан в журнал
 _PROVIDER_LOCK = threading.Lock()
 
 
@@ -1182,13 +1241,18 @@ def provider_servers(name, provider, first_wait=2.0, ttl=20):
         try:
             box["pairs"] = _filter_pairs(name, provider.servers())
         except Exception as e:  # noqa: BLE001 - список просто останется прежним
-            log_throttled(("rows", name), f"{name}: список не получен: {type(e).__name__}: {e}")
+            with _PROVIDER_LOCK:
+                first_fail = name not in _PROVIDER_FAIL_LOGGED
+                _PROVIDER_FAIL_LOGGED.add(name)
+            if first_fail:
+                log(f"{name}: список не получен: {type(e).__name__}: {e}")
         finally:
             with _PROVIDER_LOCK:
                 _PROVIDER_BUSY.discard(name)
                 if "pairs" in box:
                     _PROVIDER_ROWS[name] = (time.time(), box["pairs"])
                     _PROVIDER_FAIL.pop(name, None)
+                    _PROVIDER_FAIL_LOGGED.discard(name)
                 else:
                     _PROVIDER_FAIL[name] = time.time() + PROVIDER_FAIL_PAUSE
 
@@ -1610,8 +1674,7 @@ def ping_all_servers():
             threads.append(thread)
         for thread in threads:
             thread.join()
-    if targets:
-        log(f"ping scan: проверено {len(targets)} узлов")
+    # Итог обхода в журнал не пишем: каждые 5 минут это будило спящий винт.
 
 
 def ping_loop():
@@ -1661,7 +1724,9 @@ def _cached_build(name, builder, timeout):
             data = builder()
             spent = time.time() - started
             if spent > 5:
-                log(f"cache {name}: собиралось {spent:.0f} с")
+                log_throttled(("slow-cache", name),
+                              f"cache {name}: собиралось {spent:.0f} с",
+                              period=3600)
             # Пока собирали, сервер могли переключить — такой ответ уже старый
             # и не должен попасть в кэш даже после его сброса (пустота лучше
             # старого ответа: следующий запрос соберёт свежий).

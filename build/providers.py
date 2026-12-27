@@ -29,6 +29,11 @@ import urllib.request
 
 import bunny_api
 
+# Каталоги провайдеров — напрямую, мимо системного прокси: при старте моста
+# прокси указывает на него же (8899), и запросы получают 502 вместо списка.
+urllib.request.install_opener(
+    urllib.request.build_opener(urllib.request.ProxyHandler({})))
+
 CATALOG_URL = ("https://raw.githubusercontent.com/Arachundr/"
                "nu-vpn-pogodi-catalog/master/servers.json")
 CATALOG_TIMEOUT = 8
@@ -164,7 +169,18 @@ class Provider:
         self.log = log or (lambda message: None)
         self.title = str(self.config.get("title") or self.type or self.name)
         self.enabled = bool(self.config.get("enabled", True))
+        self._last_info = ""
         self.apply_passport(self.config)
+
+    def _log_once(self, message):
+        """Пишет информационное сообщение, только если текст изменился.
+
+        Повтор одного и того же «узлов в пуле 11» каждые 5 минут — лишний
+        и шум, и запись на диск (на спящем винте это его раскрутка).
+        """
+        if message != getattr(self, "_last_info", ""):
+            self._last_info = message
+            (getattr(self, "_log", None) or self.log)(message)
 
     # -- паспорт
     def apply_passport(self, cfg):
@@ -385,7 +401,7 @@ class JsonConfigProvider(Provider):
             raise ProviderError("json_config: url not configured")
         request = urllib.request.Request(self.url, headers={"User-Agent": JSON_UA})
         try:
-            with urllib.request.urlopen(request, timeout=JSON_TIMEOUT, context=_SSL) as resp:
+            with urllib.request.urlopen(request, timeout=JSON_TIMEOUT) as resp:
                 body = resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             raise ProviderError(f"json_config http {e.code}")
@@ -629,8 +645,7 @@ class BrowsecProvider(Provider):
                     "Pragma": "no-cache",
                 })
                 try:
-                    with urllib.request.urlopen(request, timeout=JSON_TIMEOUT,
-                                                context=_SSL) as resp:
+                    with urllib.request.urlopen(request, timeout=JSON_TIMEOUT) as resp:
                         data = json.loads(resp.read().decode("utf-8", "replace"))
                 except Exception as e:
                     last = f"browsec {base}: {type(e).__name__}"
@@ -665,7 +680,7 @@ class BrowsecProvider(Provider):
                     self._pool = pool
                     self._pool_ts = now
                     self._pool_error = None
-                self._log(f"browsec: стран в пуле {len(pool)} ({base})")
+                self._log_once(f"browsec: стран в пуле {len(pool)} ({base})")
                 return dict(pool)
 
             with self._lock:
@@ -796,7 +811,7 @@ class CensorProvider(Provider):
         try:
             self._refresh_pool()
         except Exception as e:
-            self._log(f"censor: список релеев недоступен: {type(e).__name__}: {e}")
+            self._log_once(f"censor: список релеев недоступен: {type(e).__name__}: {e}")
 
     def _refresh_pool(self):
         with self._pool_lock:
@@ -816,8 +831,7 @@ class CensorProvider(Provider):
                     "Pragma": "no-cache",
                 })
                 try:
-                    with urllib.request.urlopen(request, timeout=JSON_TIMEOUT,
-                                                context=_SSL) as resp:
+                    with urllib.request.urlopen(request, timeout=JSON_TIMEOUT) as resp:
                         data = json.loads(resp.read().decode("utf-8", "replace"))
                 except Exception as e:
                     last = f"censor {base}: {type(e).__name__}"
@@ -831,7 +845,7 @@ class CensorProvider(Provider):
                     self._pool = pool
                     self._pool_ts = now
                     self._pool_error = None
-                self._log(f"censor: релеев в пуле {len(pool)} ({base})")
+                self._log_once(f"censor: релеев в пуле {len(pool)} ({base})")
                 return
 
             with self._lock:
@@ -994,8 +1008,7 @@ class RusVpnProvider(Provider):
                 "Accept": "application/json",
             })
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout,
-                                            context=_SSL) as resp:
+                with urllib.request.urlopen(request, timeout=self.timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8", "replace"))
             except urllib.error.HTTPError as e:
                 raise ProviderError(f"rusvpn: сервер ответил ошибкой HTTP {e.code}")
@@ -1014,7 +1027,7 @@ class RusVpnProvider(Provider):
                 self._nodes = nodes
                 self._titles = titles
                 self._nodes_ts = now
-            self._log(f"rusvpn: серверов в списке {len(nodes)}")
+            self._log_once(f"rusvpn: серверов в списке {len(nodes)}")
             return dict(nodes), dict(titles)
 
     @staticmethod
@@ -1435,6 +1448,7 @@ class AnonVpnProvider(Provider):
         self._cred_lock = threading.Lock()   # single-flight паролей
         self._cache_lock = threading.Lock()  # ленивый дисковый кэш
         self._cache = None                   # загружается при первом обращении
+        self._disk_saved_at = 0              # saved_at, реально лежащий на диске
         self._domain = ""
         self._nodes = {}                     # "host:port" -> {host,port,title}
         self._nodes_ts = 0.0
@@ -1470,8 +1484,7 @@ class AnonVpnProvider(Provider):
         request = urllib.request.Request(domain + path, data=data,
                                          headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout,
-                                        context=_SSL) as resp:
+            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
                 body = resp.read()
         except urllib.error.HTTPError as e:
             raise ProviderError(f"HTTP {e.code}")
@@ -1513,6 +1526,10 @@ class AnonVpnProvider(Provider):
             for key in ("nodes", "creds"):
                 if not isinstance(data.get(key), dict):
                     data[key] = {}
+            try:
+                self._disk_saved_at = int(data.get("saved_at") or 0)
+            except (TypeError, ValueError):
+                self._disk_saved_at = 0
             self._cache = data
         return self._cache
 
@@ -1528,6 +1545,10 @@ class AnonVpnProvider(Provider):
                 json.dump(self._cache, f, ensure_ascii=False)
             os.replace(tmp, self.cache_path)
             tmp = None
+            try:
+                self._disk_saved_at = int(self._cache.get("saved_at") or 0)
+            except (TypeError, ValueError):
+                self._disk_saved_at = int(time.time())
         except Exception:
             pass
         finally:
@@ -1538,27 +1559,38 @@ class AnonVpnProvider(Provider):
                     pass
 
     def _cache_save_nodes(self, nodes):
+        now = int(time.time())
+        new_nodes = {key: dict(node) for key, node in nodes.items()}
         with self._cache_lock:
             data = self._cache_loaded()
+            same = (data.get("nodes") == new_nodes
+                    and data.get("domain") == self._domain)
             data["version"] = ANONVPN_CACHE_VERSION
-            data["saved_at"] = int(time.time())
+            data["saved_at"] = now
             data["domain"] = self._domain
-            data["nodes"] = {key: dict(node) for key, node in nodes.items()}
+            data["nodes"] = new_nodes
+            # Тот же список и диск уже не старый — не переписываем файл
+            # каждые 5 минут (на спящем винте это его раскрутка).
+            if same and now - self._disk_saved_at < ANONVPN_DISK_TTL - 1800:
+                return
             self._cache_write()
 
     def _cache_save_creds(self, updates):
         now = time.time()
         with self._cache_lock:
             data = self._cache_loaded()
-            creds = data.setdefault("creds", {})
+            creds = dict(data.get("creds") or {})
             for key, (expires, info) in updates.items():
                 creds[key] = {"u": info["username"], "p": info["password"],
                               "exp": int(expires)}
-            data["creds"] = {
+            new_creds = {
                 key: value for key, value in creds.items()
                 if isinstance(value, dict)
                 and int(value.get("exp") or 0) > now
                 and value.get("u") and value.get("p")}
+            if new_creds == data.get("creds"):
+                return  # пароли те же — файл не трогаем
+            data["creds"] = new_creds
             self._cache_write()
 
     def _cache_nodes(self):
@@ -1664,7 +1696,7 @@ class AnonVpnProvider(Provider):
                     self._nodes = nodes
                     self._nodes_ts = time.time()
                     self._nodes_error = None
-                self._log(f"anonvpn: узлов в пуле {len(nodes)} ({self._domain})")
+                self._log_once(f"anonvpn: узлов в пуле {len(nodes)} ({self._domain})")
                 return dict(nodes)
             # Пустой/поддельный ответ или сетевой сбой — берём прошлый
             # удачный список с диска, если он ещё свежий.
@@ -1674,7 +1706,7 @@ class AnonVpnProvider(Provider):
                     self._nodes = disk_nodes
                     self._nodes_ts = time.time()
                     self._nodes_error = None
-                self._log(f"anonvpn: узлов из дискового кэша {len(disk_nodes)}")
+                self._log_once(f"anonvpn: узлов из дискового кэша {len(disk_nodes)}")
                 return dict(disk_nodes)
             if error is not None:
                 message = str(error)
@@ -1849,6 +1881,8 @@ class UnifiedProvider(Provider):
         self._retry_at = 0.0
         self._cache = {}         # id -> (expires_ts, session)
         self._registry = {}
+        self._cache_fp = None    # последний записанный/прочитанный каталог
+        self._fail_logged = False
 
     def bind(self, registry):
         """Подключает реестр, чтобы брать сессии bunny/dp у их провайдеров."""
@@ -1871,8 +1905,7 @@ class UnifiedProvider(Provider):
     # -- каталог
     def _http_catalog(self):
         request = urllib.request.Request(self.url, headers={"User-Agent": JSON_UA})
-        with urllib.request.urlopen(request, timeout=self.timeout,
-                                    context=_SSL) as resp:
+        with urllib.request.urlopen(request, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
 
     def _read_cache(self):
@@ -1881,17 +1914,24 @@ class UnifiedProvider(Provider):
                 data = json.load(f)
         except (OSError, ValueError):
             return None
-        return data if isinstance(data, dict) and data.get("servers") else None
+        if not (isinstance(data, dict) and data.get("servers")):
+            return None
+        self._cache_fp = json.dumps(data, ensure_ascii=False)
+        return data
 
     def _write_cache(self, data):
+        payload = json.dumps(data, ensure_ascii=False)
+        if payload == self._cache_fp:
+            return  # тот же каталог: файл не трогаем, спящий винт не будим
         tmp = self.cache_path + ".tmp"
         try:
             parent = os.path.dirname(self.cache_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
+                f.write(payload)
             os.replace(tmp, self.cache_path)
+            self._cache_fp = payload
         except OSError:
             try:
                 os.remove(tmp)
@@ -1956,8 +1996,16 @@ class UnifiedProvider(Provider):
             try:
                 data = self._http_catalog()
                 fresh = True
+                self._fail_logged = False
             except Exception as e:
-                self._log(f"unified: каталог недоступен: {type(e).__name__}: {e}")
+                if not self._fail_logged:
+                    self._fail_logged = True
+                    self._log(f"unified: каталог недоступен: {type(e).__name__}: {e}")
+                if self._entries:
+                    # Список уже в памяти: старые узлы остаются, к диску не лезем.
+                    with self._lock:
+                        self._ts = time.time()
+                    return
                 data = self._read_cache()
 
             entries = {}
@@ -1965,7 +2013,7 @@ class UnifiedProvider(Provider):
                 try:
                     entries = self._parse_catalog(data)
                 except Exception as e:
-                    self._log(f"unified: битый каталог: {type(e).__name__}: {e}")
+                    self._log_once(f"unified: битый каталог: {type(e).__name__}: {e}")
                     data = self._read_cache()
                     if data is not None:
                         try:
@@ -1989,8 +2037,8 @@ class UnifiedProvider(Provider):
                 self._retry_at = 0.0
             if fresh:
                 self._write_cache(data)
-            self._log(f"unified: узлов в пуле {len(entries)} "
-                      f"({'сеть' if fresh else 'кэш'})")
+            self._log_once(f"unified: узлов в пуле {len(entries)} "
+                           f"({'сеть' if fresh else 'кэш'})")
 
     def _ensure(self):
         try:

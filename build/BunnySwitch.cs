@@ -1094,7 +1094,7 @@ namespace BunnySwitch
     internal sealed class MainForm : Form
     {
         private const string AppName = "NuVpnPogodi";
-        private const string AppVersion = "4.4";
+        private const string AppVersion = "4.6";
         private const string ProfileName = "NuVpnPogodi";
         private const string TaskName = "NuVpnPogodi";
         private const string LegacyTaskName = "BunnySwitch";
@@ -2789,9 +2789,10 @@ namespace BunnySwitch
                             Thread.Sleep(1000);
                         }
                         Thread.Sleep(1000);
-                        // Метка: эту установку сделали мы. Удалятор не должен
-                        // трогать чужой ProxyBridge, если метки нет.
-                        Program.WriteTextSafe(Path.Combine(configDir, "proxybridge_owned.txt"), "1\r\n");
+                        // Метка: эту установку сделали мы, и порт, на котором работал
+                        // наш профиль. Удалятор не трогает чужой ProxyBridge: метки нет,
+                        // она битая или порт активного профиля не совпал.
+                        Program.WriteTextSafe(Path.Combine(configDir, "proxybridge_owned.txt"), port.ToString() + "\r\n");
                         return target;
                     }
                     Thread.Sleep(1000);
@@ -2923,11 +2924,29 @@ namespace BunnySwitch
             return false;
         }
 
+        private bool MarkerOwned()
+        {
+            // Метка наша, только если в ней записан настоящий порт (число 1..65535).
+            // Пустой или испорченный файл — не признак нашей установки.
+            try
+            {
+                string path = Path.Combine(configDir, "proxybridge_owned.txt");
+                if (!File.Exists(path))
+                    return false;
+                int saved;
+                return int.TryParse(File.ReadAllText(path).Trim(), out saved) && saved > 0 && saved < 65536;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private bool OwnProxyBridgeAlive()
         {
             // Маркер на диске — признак нашей установки; pid в памяти теряется
             // после перезапуска окна. Если маркер есть и жив процесс — это наш.
-            if (File.Exists(Path.Combine(configDir, "proxybridge_owned.txt")))
+            if (MarkerOwned())
             {
                 var procs = Process.GetProcessesByName("ProxyBridge");
                 if (procs.Length > 0)
